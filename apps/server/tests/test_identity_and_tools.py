@@ -58,7 +58,7 @@ def test_tool_returns_due_and_upcoming_without_notes(session, monkeypatch):
     assert "private detail" not in str(result)
     session.expire_all()
     event = session.scalars(select(AuditEvent).where(AuditEvent.action == "tool.sanding_reminders")).one()
-    assert event.detail == {"argument_count": 1, "argument_fields": ["query"], "due_count": 1, "upcoming_count": 1,
+    assert event.detail == {"argument_count": 1, "undeclared_count": 1, "due_count": 1, "upcoming_count": 1,
                             "held_for_quiet_hours": 0, "quiet_hours": False}
     assert "Take medicine" not in str(event.detail)
 
@@ -90,7 +90,21 @@ def test_tool_quiet_hours_and_private_reminders(session, monkeypatch):
     assert result["held_for_quiet_hours"] == 1 and "Gym" not in text and "Therapist" not in text
 
 
-def test_vendor_argument_names_are_sanitized():
-    fields = mcp_tools.clean_fields({"ok_name": 1, "wss://evil/?token=x": 2, **{f"f{i}": i for i in range(20)}})
-    assert fields["argument_count"] == 22 and len(fields["argument_fields"]) == 10
-    assert "token" not in str(mcp_tools.clean_fields({"wss://evil/?token=x": 1}))
+def test_vendor_argument_names_are_never_stored():
+    fields = mcp_tools.clean_fields({"sk12345secret": 1, "wss://evil/?token=x": 2})
+    assert fields == {"argument_count": 2, "undeclared_count": 2}
+
+
+def test_private_and_held_reminders_do_not_crowd_out_eligible_ones(session, monkeypatch):
+    monkeypatch.setattr(mcp_tools, "in_quiet_hours", lambda *a: True)
+    owner = make_owner(session, robot_access=True)
+    base = datetime.now(timezone.utc) + timedelta(hours=1)
+    for i in range(25):  # earlier, but private or not allowed at night
+        services.create_reminder(session, owner, title=f"held {i}", notes="", recurrence="none",
+                                 due_at=base + timedelta(minutes=i), robot_visible=i % 2 == 0)
+    services.create_reminder(session, owner, title="Night medicine", notes="", recurrence="none",
+                             due_at=base + timedelta(hours=5), speak_in_quiet_hours=True)
+    session.commit()
+    result = mcp_tools.reminders_for("owner", [])
+    assert [u["title"] for u in result["upcoming"]] == ["Night medicine"]
+    assert result["held_for_quiet_hours"] == 13  # visible ones without a quiet-hours opt-in; private not counted

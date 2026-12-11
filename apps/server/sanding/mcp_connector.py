@@ -15,7 +15,8 @@ import os
 import random
 import signal
 import sys
-from urllib.parse import urlsplit
+import threading
+from urllib.parse import parse_qsl, urlsplit
 
 import websockets
 from sqlalchemy.dialects.postgresql import insert
@@ -32,33 +33,63 @@ child_log = logging.getLogger("sanding.mcp_tools.stderr")
 
 
 class Redactor(logging.Filter):
+    """Removes the access-point URL, its query string and each credential value from log records.
+
+    Runs on the full message; truncation happens afterwards, so a secret can never be cut in half
+    and leave a prefix behind.
+    """
+
+    MAX_MESSAGE = 4000
+
     def __init__(self, secret: str):
         super().__init__()
-        self.secret = secret
+        parts = urlsplit(secret) if secret else None
+        candidates = [secret]
+        if parts and parts.query:
+            candidates.append(parts.query)
+            candidates += [value for _, value in parse_qsl(parts.query) if len(value) >= 6]
+        # longest first, so a full URL is replaced before its pieces
+        self.secrets = sorted({c for c in candidates if c}, key=len, reverse=True)
+
+    def redact(self, message: str) -> str:
+        for value in self.secrets:
+            message = message.replace(value, "<redacted>")
+        return message
 
     def filter(self, record):
         message = record.getMessage()
         if record.exc_info:  # tracebacks can quote the URL too; keep only the exception type
             message += f" ({record.exc_info[0].__name__})"
             record.exc_info = record.exc_text = None
-        if self.secret:
-            message = message.replace(self.secret, "<MCP_ENDPOINT>")
-            # also the query string alone (the token), in case only part of the URL is quoted
-            query = urlsplit(self.secret).query
-            if query:
-                message = message.replace(query, "<MCP_TOKEN>")
+        message = self.redact(message)
+        if len(message) > self.MAX_MESSAGE:
+            message = message[: self.MAX_MESSAGE] + " [truncated]"
         record.msg, record.args = message, ()
         return True
 
 
-def report(connected: bool, **info) -> None:
-    """Record connector state for the console. Failures here never stop the bridge."""
+_state_lock = threading.Lock()
+_generation = 0  # bumped on every disconnect; a heartbeat from an older session is dropped
+
+
+def report(connected: bool, generation: int | None = None, **info) -> None:
+    """Record connector state for the console. Failures here never stop the bridge.
+
+    A 'connected' heartbeat carries the session generation; if that session has since ended,
+    the write is skipped, so it can never overwrite the disconnected state.
+    """
+    global _generation
     try:
-        now = utcnow()
-        payload = {"connected": connected, **info}
-        with session_scope() as session:
-            session.execute(insert(Heartbeat).values(name="mcp_connector", beat_at=now, info=payload)
-                            .on_conflict_do_update(index_elements=["name"], set_={"beat_at": now, "info": payload}))
+        with _state_lock:
+            if connected and generation is not None and generation != _generation:
+                return
+            if not connected:
+                _generation += 1
+            now = utcnow()
+            payload = {"connected": connected, **info}
+            with session_scope() as session:
+                session.execute(insert(Heartbeat).values(name="mcp_connector", beat_at=now, info=payload)
+                                .on_conflict_do_update(index_elements=["name"], set_={"beat_at": now, "info": payload}))
     except Exception:
         log.warning("could not record connector state", exc_info=False)
 
@@ -79,13 +110,13 @@ async def pump_child_to_ws(child, ws):
 async def pump_stderr(child):
     # Through logging, so the redaction filter applies to everything the tool server prints.
     while line := await child.stderr.readline():
-        child_log.info("%s", line.decode("utf-8", "replace").rstrip()[:2000])
+        child_log.info("%s", line.decode("utf-8", "replace").rstrip())  # redacted, then truncated, by the filter
 
 
-async def keep_reporting(since: str):
+async def keep_reporting(since: str, generation: int):
     while True:
         await asyncio.sleep(HEARTBEAT_SECONDS)
-        await asyncio.to_thread(report, True, since=since)
+        await asyncio.to_thread(report, True, generation, since=since)
 
 
 async def session(endpoint: str, command: list[str], stop: asyncio.Event) -> None:
@@ -96,9 +127,10 @@ async def session(endpoint: str, command: list[str], stop: asyncio.Event) -> Non
                                                      stdout=asyncio.subprocess.PIPE,
                                                      stderr=asyncio.subprocess.PIPE, limit=MAX_LINE)
         since = utcnow().isoformat(timespec="seconds")
-        await asyncio.to_thread(report, True, since=since)
+        generation = _generation
+        await asyncio.to_thread(report, True, generation, since=since)
         pumps = [asyncio.create_task(pump_ws_to_child(ws, child)), asyncio.create_task(pump_child_to_ws(child, ws))]
-        helpers = [asyncio.create_task(pump_stderr(child)), asyncio.create_task(keep_reporting(since))]
+        helpers = [asyncio.create_task(pump_stderr(child)), asyncio.create_task(keep_reporting(since, generation))]
         stopper = asyncio.create_task(stop.wait())
         try:
             done, _ = await asyncio.wait([*pumps, stopper], return_when=asyncio.FIRST_COMPLETED)

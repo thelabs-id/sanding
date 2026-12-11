@@ -24,16 +24,19 @@ stamp=$(date -u +%Y%m%dT%H%M%SZ)
 target="$BACKUP_DIR/sanding-$stamp.dump.age"
 compose=(docker compose --project-directory "$APP_DIR")
 
-# Stream: pg_dump -> (listed by pg_restore as a check) -> age. A dump that cannot be listed is not a backup.
-listing=$(mktemp)
-trap 'rm -f "$listing" "$target.partial"' EXIT
+# Stream: pg_dump -> tee -> age, while a full pg_restore to /dev/null reads the whole archive as a check.
+# Plaintext never touches disk. The check consumes everything tee sends (no early-exit broken pipe),
+# and its exit status is recorded and verified explicitly.
+check_status=$(mktemp)
+trap 'rm -f "$check_status" "$target.partial"' EXIT
 "${compose[@]}" exec -T postgres pg_dump -U sanding -d sanding --format=custom --no-owner \
-  | tee >("${compose[@]}" exec -T postgres pg_restore --list > "$listing") \
+  | tee >("${compose[@]}" exec -T postgres pg_restore -f /dev/null > /dev/null 2>&1; echo $? > "$check_status") \
   | age --encrypt --recipients-file "$RECIPIENTS" > "$target.partial"
-wait
-grep -q 'TABLE DATA public alembic_version' "$listing" || { echo "dump failed its listing check" >&2; exit 1; }
+for _ in $(seq 1 120); do [ -s "$check_status" ] && break; sleep 1; done  # wait for the check to finish
+[ "$(cat "$check_status" 2>/dev/null)" = "0" ] || { echo "dump failed its full-read check" >&2; exit 1; }
 mv "$target.partial" "$target"
-sha256sum "$target" > "$target.sha256"
+# Checksum by file name only, so the pair can be verified wherever it is downloaded.
+(cd "$BACKUP_DIR" && sha256sum "$(basename "$target")" > "$(basename "$target").sha256")
 find "$BACKUP_DIR" -maxdepth 1 -name 'sanding-*.dump*' -mtime +"$RETENTION_DAYS" -delete
 echo "encrypted backup written: $target ($(du -h "$target" | cut -f1))"
 

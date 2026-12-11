@@ -62,7 +62,7 @@ chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
 ```
 - `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk), keeps 30 days locally and offsite. It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
 - `sanding-restore-drill.sh <private-key-file> [backup]` decrypts the newest backup into a throwaway container and prints row counts and the schema version. Run it after setup and after each schema change, then remove the key file from the VPS.
-- To restore for real, stop `api`, `worker` and `mcp`, restore into `postgres` with `pg_restore --clean`, start the services and verify identity and reminders in the console. `SANDING_DATA_KEY` is not in the backup; restore it from its own offline copy.
+- To restore for real: stop `api`, `worker` and `mcp`; restore into `postgres` with `pg_restore --clean`; run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It signs out every session, including any revoked after the snapshot was taken, and turns robot access off until the owner re-approves it, so nothing withdrawn after the snapshot comes back. Then start the services and verify identity and reminders in the console. `SANDING_DATA_KEY` is not in the backup; restore it from its own offline copy. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
 
 ## Tests
 The tests erase every table before each test. They refuse to run unless `SANDING_TEST_DATABASE_URL` points to a database whose name ends in `_test`; they never use `DATABASE_URL`:

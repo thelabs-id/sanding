@@ -40,3 +40,33 @@ def test_connector_relays_redacts_and_stops(caplog):
     assert "child saw" in caplog.text            # tool-server stderr goes through logging
     assert ENDPOINT_SECRET not in caplog.text     # and the token is redacted there
     assert "connector stopped" in caplog.text
+
+
+def test_redaction_covers_isolated_values_and_runs_before_truncation():
+    import logging as _l
+    redactor = mcp_connector.Redactor("wss://api.example/mcp/?token=abcdef123456&x=1")
+    long = "x" * 3995 + "abcdef123456"
+    for message in ("value abcdef123456 alone", long):
+        record = _l.LogRecord("t", _l.INFO, __file__, 1, "%s", (message,), None)
+        redactor.filter(record)
+        assert "abcdef" not in record.getMessage()
+
+
+def test_late_heartbeat_cannot_overwrite_disconnected(monkeypatch):
+    writes = []
+
+    class Scope:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, statement):
+            writes.append(statement.compile().params["info"]["connected"])
+
+    monkeypatch.setattr(mcp_connector, "session_scope", Scope)
+    generation = mcp_connector._generation
+    mcp_connector.report(False)            # session ended
+    mcp_connector.report(True, generation)  # heartbeat that was already in flight
+    assert writes == [False]

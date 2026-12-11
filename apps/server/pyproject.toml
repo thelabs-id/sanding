@@ -32,7 +32,7 @@ build-backend = "setuptools.build_meta"
 include = ["sanding*"]
 
 [tool.setuptools.package-data]
-sanding = ["web/templates/*.html", "web/static/*"]
+sanding = ["web/templates/*.html", "web/static/*", "web/static/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

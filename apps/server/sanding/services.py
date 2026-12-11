@@ -1,7 +1,7 @@
 """Owner-scoped domain operations shared by the console, worker, CLI and MCP tools."""
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select, update
@@ -114,10 +114,15 @@ def rollback_profile(session: Session, owner: Owner, version: int) -> CompanionP
 
 def parse_local(value: str, tz_name: str) -> datetime:
     """Parse an HTML datetime-local value in the given timezone to UTC."""
+    return parse_local_with_wall(value, tz_name)[0]
+
+
+def parse_local_with_wall(value: str, tz_name: str) -> tuple[datetime, time]:
+    """UTC instant plus the wall-clock time exactly as typed (which may fall in a DST gap)."""
     local = datetime.fromisoformat(value)
     if local.tzinfo is not None:
         raise ValueError("Give a local date and time without an offset.")
-    return local.replace(tzinfo=ZoneInfo(tz_name)).astimezone(timezone.utc)
+    return local.replace(tzinfo=ZoneInfo(tz_name)).astimezone(timezone.utc), local.time()
 
 
 def _validate_reminder(title: str, notes: str, recurrence: str) -> tuple[str, str]:
@@ -145,14 +150,15 @@ def get_reminder(session: Session, owner: Owner, reminder_id, lock: bool = False
 
 def create_reminder(session: Session, owner: Owner, *, title: str, notes: str, due_at: datetime, recurrence: str,
                     speak_in_quiet_hours: bool = False, robot_visible: bool = True,
-                    now: datetime | None = None) -> Reminder:
+                    wall: time | None = None, now: datetime | None = None) -> Reminder:
     title, notes = _validate_reminder(title, notes, recurrence)
     if due_at <= (now or utcnow()) - timedelta(minutes=1) and recurrence == "none":
         raise ValueError("A one-time reminder must be in the future.")
     workspace = personal_workspace(session, owner)
     reminder = Reminder(owner_id=owner.id, workspace_id=workspace.id, title=title, notes=notes,
                         timezone=owner.timezone, first_due_at=due_at, next_due_at=due_at, recurrence=recurrence,
-                        speak_in_quiet_hours=speak_in_quiet_hours, robot_visible=robot_visible)
+                        speak_in_quiet_hours=speak_in_quiet_hours, robot_visible=robot_visible,
+                        anchor_time=wall)
     session.add(reminder)
     session.flush()
     audit(session, actor="owner", action="reminder.create", owner_id=owner.id, workspace_id=workspace.id,
@@ -161,24 +167,34 @@ def create_reminder(session: Session, owner: Owner, *, title: str, notes: str, d
 
 
 def update_reminder(session: Session, owner: Owner, reminder_id, *, title: str, notes: str, due_at: datetime,
-                    recurrence: str, speak_in_quiet_hours: bool, robot_visible: bool = True) -> Reminder:
-    """Edit and reschedule. Occurrences of the old schedule that are still due are cancelled."""
+                    recurrence: str, speak_in_quiet_hours: bool, robot_visible: bool = True,
+                    wall: time | None = None) -> Reminder:
+    """Edit and, if the schedule changed, reschedule.
+
+    Due occurrences are cancelled only when the schedule changes, and never the one at the
+    submitted instant: a stale form that re-submits a time that has just fired keeps that
+    occurrence instead of cancelling it and having the scheduler skip its replacement.
+    """
     reminder = get_reminder(session, owner, reminder_id, lock=True)
     if reminder.status == "cancelled":
         raise ValueError("A cancelled reminder cannot be edited.")
     title, notes = _validate_reminder(title, notes, recurrence)
     if recurrence == "none" and due_at <= utcnow() - timedelta(minutes=1):
         raise ValueError("A one-time reminder must be in the future.")
-    superseded = cancel_open_occurrences(session, reminder)
-    reminder.title, reminder.notes, reminder.recurrence = title, notes, recurrence
+    unchanged = (reminder.status == "active" and due_at == reminder.next_due_at
+                 and recurrence == reminder.recurrence and reminder.timezone == owner.timezone)
+    superseded = 0 if unchanged else cancel_open_occurrences(session, reminder, keep_at=due_at)
+    reminder.title, reminder.notes = title, notes
     reminder.speak_in_quiet_hours, reminder.robot_visible = speak_in_quiet_hours, robot_visible
-    # The form is shown and parsed in the owner's current timezone, so the schedule follows it.
-    reminder.timezone = owner.timezone
-    reminder.first_due_at = due_at
-    reminder.next_due_at = due_at
-    reminder.status = "active"
+    if not unchanged:
+        # The form is shown and parsed in the owner's current timezone, so the schedule follows it.
+        reminder.recurrence, reminder.timezone = recurrence, owner.timezone
+        reminder.first_due_at = reminder.next_due_at = due_at
+        reminder.anchor_time = wall
+        reminder.status = "active"
     audit(session, actor="owner", action="reminder.update", owner_id=owner.id, workspace_id=reminder.workspace_id,
-          target_type="reminder", target_id=reminder.id, recurrence=recurrence, superseded_occurrences=superseded)
+          target_type="reminder", target_id=reminder.id, recurrence=recurrence, rescheduled=not unchanged,
+          superseded_occurrences=superseded)
     return reminder
 
 
@@ -199,27 +215,45 @@ def list_reminders(session: Session, owner: Owner) -> list[Reminder]:
                                                        Reminder.workspace_id == workspace.id).order_by(*order)))
 
 
+def _upcoming_query(owner: Owner, workspace: Workspace, now: datetime, within: timedelta, *extra):
+    return select(Reminder).where(Reminder.owner_id == owner.id, Reminder.workspace_id == workspace.id,
+                                  Reminder.status == "active", Reminder.next_due_at.is_not(None),
+                                  Reminder.next_due_at > now, Reminder.next_due_at <= now + within, *extra)
+
+
 def upcoming(session: Session, owner: Owner, *, within: timedelta = timedelta(days=7), limit: int = 5,
-             now: datetime | None = None) -> list[Reminder]:
+             now: datetime | None = None, where: tuple = ()) -> list[Reminder]:
     now = now or utcnow()
     workspace = personal_workspace(session, owner)
-    return list(session.scalars(
-        select(Reminder).where(Reminder.owner_id == owner.id, Reminder.workspace_id == workspace.id,
-                               Reminder.status == "active", Reminder.next_due_at.is_not(None),
-                               Reminder.next_due_at > now, Reminder.next_due_at <= now + within)
-        .order_by(Reminder.next_due_at).limit(limit)))
+    return list(session.scalars(_upcoming_query(owner, workspace, now, within, *where)
+                                .order_by(Reminder.next_due_at).limit(limit)))
 
 
-def due_now(session: Session, owner: Owner, limit: int = 10,
-            now: datetime | None = None) -> list[tuple[ReminderOccurrence, Reminder]]:
+def count_upcoming(session: Session, owner: Owner, *, within: timedelta, now: datetime, where: tuple = ()) -> int:
+    workspace = personal_workspace(session, owner)
+    query = _upcoming_query(owner, workspace, now, within, *where).with_only_columns(func.count())
+    return session.scalar(query.order_by(None)) or 0
+
+
+def _due_query(owner: Owner, workspace: Workspace, now: datetime, *extra):
+    return (select(ReminderOccurrence, Reminder).join(Reminder, Reminder.id == ReminderOccurrence.reminder_id)
+            .where(ReminderOccurrence.owner_id == owner.id, ReminderOccurrence.workspace_id == workspace.id,
+                   ReminderOccurrence.state == "due", ReminderOccurrence.expires_at > now, *extra))
+
+
+def due_now(session: Session, owner: Owner, limit: int = 10, now: datetime | None = None,
+            where: tuple = ()) -> list[tuple[ReminderOccurrence, Reminder]]:
     """Occurrences that are due and still current, even if the worker has not expired them yet."""
     now = now or utcnow()
     workspace = personal_workspace(session, owner)
-    return list(session.execute(
-        select(ReminderOccurrence, Reminder).join(Reminder, Reminder.id == ReminderOccurrence.reminder_id)
-        .where(ReminderOccurrence.owner_id == owner.id, ReminderOccurrence.workspace_id == workspace.id,
-               ReminderOccurrence.state == "due", ReminderOccurrence.expires_at > now)
-        .order_by(ReminderOccurrence.scheduled_at.desc()).limit(limit)).all())
+    return list(session.execute(_due_query(owner, workspace, now, *where)
+                                .order_by(ReminderOccurrence.scheduled_at.desc()).limit(limit)).all())
+
+
+def count_due(session: Session, owner: Owner, *, now: datetime, where: tuple = ()) -> int:
+    workspace = personal_workspace(session, owner)
+    query = _due_query(owner, workspace, now, *where).with_only_columns(func.count())
+    return session.scalar(query.order_by(None)) or 0
 
 
 def recent_occurrences(session: Session, owner: Owner, limit: int = 20) -> list[tuple[ReminderOccurrence, Reminder]]:

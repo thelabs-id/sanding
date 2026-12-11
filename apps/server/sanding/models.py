@@ -100,6 +100,9 @@ class Reminder(Base):
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), nullable=False)
     first_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # The local time of day the owner typed. Kept separately because a time inside a DST gap
+    # cannot be recovered from the normalized UTC instant.
+    anchor_time: Mapped[time | None] = mapped_column(Time)
     recurrence: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)

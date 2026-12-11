@@ -8,7 +8,10 @@ set -euo pipefail
 identity=${1:?usage: sanding-restore-drill.sh IDENTITY_FILE [BACKUP.dump.age]}
 BACKUP_DIR=${BACKUP_DIR:-/var/backups/sanding}
 dump=${2:-$(ls -1t "$BACKUP_DIR"/sanding-*.dump.age | head -1)}
-sha256sum --check --quiet "$dump.sha256"
+# Compare against the recorded hash of this exact file, wherever it was downloaded to.
+expected=$(cut -d' ' -f1 "$dump.sha256")
+actual=$(sha256sum "$dump" | cut -d' ' -f1)
+[ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "checksum mismatch for $dump" >&2; exit 1; }
 name="sanding-restore-drill-$$"
 cleanup() { docker rm -f "$name" > /dev/null 2>&1 || true; }
 trap cleanup EXIT

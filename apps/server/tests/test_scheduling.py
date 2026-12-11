@@ -174,3 +174,49 @@ def test_acknowledge_does_not_overwrite_expiry(session):
     assert services.acknowledge(session, owner, occurrence.id) is False
     session.refresh(occurrence)
     assert occurrence.state == "expired"
+
+
+def test_recurring_reminder_first_entered_in_a_dst_gap_keeps_typed_time(session):
+    from zoneinfo import ZoneInfo
+    owner = make_owner(session, tz="America/New_York")
+    due_at, wall = services.parse_local_with_wall("2027-03-14T02:30", "America/New_York")  # does not exist
+    reminder = services.create_reminder(session, owner, title="Pills", notes="", recurrence="daily", due_at=due_at,
+                                        wall=wall, now=due_at - timedelta(days=1))
+    session.commit()
+    scheduling.record_due(session, now=due_at + timedelta(minutes=1))
+    session.commit()
+    session.refresh(reminder)
+    assert reminder.next_due_at.astimezone(ZoneInfo("America/New_York")).strftime("%m-%d %H:%M") == "03-15 02:30"
+
+
+def test_title_only_edit_keeps_the_current_due_occurrence(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    reminder = services.create_reminder(session, owner, title="Stretch", notes="", recurrence="daily",
+                                        due_at=now - timedelta(minutes=1), now=now - timedelta(minutes=5))
+    session.commit()
+    scheduling.record_due(session)
+    session.commit()
+    session.refresh(reminder)
+    services.update_reminder(session, owner, reminder.id, title="Stretch well", notes="", recurrence="daily",
+                             due_at=reminder.next_due_at, speak_in_quiet_hours=False)
+    session.commit()
+    assert [o.state for o in session.scalars(select(ReminderOccurrence))] == ["due"]
+
+
+def test_stale_form_resubmitting_the_fired_time_keeps_that_occurrence(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    fired_at = now - timedelta(seconds=30)
+    reminder = services.create_reminder(session, owner, title="Walk", notes="", recurrence="daily",
+                                        due_at=fired_at, now=now - timedelta(minutes=5))
+    session.commit()
+    scheduling.record_due(session)  # fires while the edit form (showing fired_at) is open
+    session.commit()
+    services.update_reminder(session, owner, reminder.id, title="Walk the dog", notes="", recurrence="daily",
+                             due_at=fired_at, speak_in_quiet_hours=False)
+    session.commit()
+    scheduling.record_due(session)
+    session.commit()
+    states = [o.state for o in session.scalars(select(ReminderOccurrence))]
+    assert states == ["due"] and len(services.due_now(session, owner)) == 1

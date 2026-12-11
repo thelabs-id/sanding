@@ -322,7 +322,8 @@ def reminders(request: Request, owner=Depends(current_owner), session=Depends(db
 
 
 def _reminder_form(owner, title, notes, due_local, recurrence, speak_in_quiet_hours, hide_from_robot):
-    return dict(title=title, notes=notes, due_at=services.parse_local(due_local, owner.timezone),
+    due_at, wall = services.parse_local_with_wall(due_local, owner.timezone)
+    return dict(title=title, notes=notes, due_at=due_at, wall=wall,
                 recurrence=recurrence, speak_in_quiet_hours=speak_in_quiet_hours == "on",
                 robot_visible=hide_from_robot != "on")
 
@@ -403,11 +404,16 @@ def identity(request: Request, owner=Depends(current_owner), session=Depends(db)
 
 
 @app.post("/identity")
-async def save_identity(request: Request, owner=Depends(current_owner), session=Depends(db)):
-    form = await request.form()
-    check_csrf(request, str(form.get("csrf", "")))
+def save_identity(request: Request, name: str = Form(""), locale: str = Form("en"), voice_ref: str = Form(""),
+                  tone: str = Form(""), humor: str = Form("0"), curiosity: str = Form("0"), formality: str = Form("0"),
+                  verbosity: str = Form("0"), proactivity: str = Form("0"), note: str = Form(""),
+                  csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db)):
+    # A plain (threadpool) endpoint: the owner row lock in save_profile must never block the event loop.
+    check_csrf(request, csrf)
+    values = dict(name=name, locale=locale, voice_ref=voice_ref, tone=tone, humor=humor, curiosity=curiosity,
+                  formality=formality, verbosity=verbosity, proactivity=proactivity)
     try:
-        profile = services.save_profile(session, owner, dict(form), note=str(form.get("note", "")))
+        profile = services.save_profile(session, owner, values, note=note)
     except (ValueError, TypeError) as error:
         flash(request, str(error), "error")
         return back("/identity")

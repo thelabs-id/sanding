@@ -33,8 +33,8 @@
         {% for field, (low, high) in ends.items() %}
         <label class="scale">
           <span class="scale-head">{{ field|capitalize }} <span class="mono">saved {{ profile[field] }}</span></span>
-          <input type="range" name="{{ field }}" min="0" max="100" step="5" value="{{ profile[field] }}">
-          <span class="scale-ends" aria-hidden="true"><span>{{ low }}</span><span>{{ high }}</span></span>
+          <input type="range" name="{{ field }}" min="0" max="100" step="1" value="{{ profile[field] }}" aria-describedby="{{ field }}-ends">
+          <span class="scale-ends" id="{{ field }}-ends"><span>0 {{ low }}</span><span>{{ high }} 100</span></span>
         </label>
         {% endfor %}
       </div>

@@ -6,7 +6,6 @@ Each call is audited without reminder text, transcripts or credentials.
 """
 
 import logging
-import re
 import sys
 from datetime import timedelta
 
@@ -15,7 +14,7 @@ from sqlalchemy import select
 from . import services
 from .config import settings
 from .db import session_scope
-from .models import Owner
+from .models import Owner, Reminder
 from .scheduling import in_quiet_hours, utcnow
 from .timefmt import label
 
@@ -26,14 +25,14 @@ Use when the user asks about their reminders, schedule or what they need to do.
 Reminders change at any time: call this tool again for every such request and never reuse an earlier answer.
 Read reminder titles exactly as returned and say the times in the owner's local time.
 If some reminders are held for quiet hours, say only how many, not what they are."""
-_FIELD = re.compile(r"[A-Za-z0-9_]{1,32}")
+DECLARED_FIELDS: frozenset[str] = frozenset()  # sanding_reminders takes no arguments
 
 
 def clean_fields(arguments) -> dict:
-    """Argument names come from the vendor: keep a bounded, safe summary, never values."""
-    names = sorted(str(key) for key in (arguments or {}))
-    return {"argument_count": len(names),
-            "argument_fields": [name if _FIELD.fullmatch(name) else "<invalid>" for name in names[:10]]}
+    """Arguments come from the vendor. Record only how many there were and how many the tool
+    does not declare: never their names or values, which could carry credentials or transcript."""
+    names = [str(key) for key in (arguments or {})]
+    return {"argument_count": len(names), "undeclared_count": sum(name not in DECLARED_FIELDS for name in names)}
 
 
 def audit_call(username: str, outcome: str, reason: str, fields: dict) -> None:
@@ -61,13 +60,16 @@ def reminders_for(username: str, fields: dict | list) -> dict:
                     "message": "Robot access to Sanding reminders is turned off. The owner can enable it in the Sanding console."}
         tz, now = owner.timezone, utcnow()
         quiet = in_quiet_hours(now, tz, owner.quiet_start, owner.quiet_end)
-        # Speech during quiet hours needs the reminder's own opt-in (BEHAVIOR.md); hidden ones never leave Sanding.
-        speakable = lambda reminder: reminder.robot_visible and (not quiet or reminder.speak_in_quiet_hours)
-        due_rows = services.due_now(session, owner, limit=20, now=now)
-        soon_rows = services.upcoming(session, owner, within=timedelta(days=7), limit=20, now=now)
-        due_items = [(occurrence, reminder) for occurrence, reminder in due_rows if speakable(reminder)][:5]
-        soon_items = [reminder for reminder in soon_rows if speakable(reminder)][:5]
-        held = sum(1 for reminder in [*(r for _, r in due_rows), *soon_rows] if reminder.robot_visible and not speakable(reminder))
+        # Filters run in SQL before the limit, so private or held reminders never crowd out eligible ones.
+        # Private reminders never leave Sanding; at night only quiet-hours opt-ins are named (BEHAVIOR.md).
+        visible = (Reminder.robot_visible.is_(True),)
+        speakable = (*visible, Reminder.speak_in_quiet_hours.is_(True)) if quiet else visible
+        held_where = (*visible, Reminder.speak_in_quiet_hours.is_(False))
+        week = timedelta(days=7)
+        due_items = services.due_now(session, owner, limit=5, now=now, where=speakable)
+        soon_items = services.upcoming(session, owner, within=week, limit=5, now=now, where=speakable)
+        held = (services.count_due(session, owner, now=now, where=held_where)
+                + services.count_upcoming(session, owner, within=week, now=now, where=held_where)) if quiet else 0
         due = [{"title": reminder.title, "was_due": label(occurrence.scheduled_at, tz)} for occurrence, reminder in due_items]
         soon = [{"title": reminder.title, "due": label(reminder.next_due_at, tz),
                  "repeats": reminder.recurrence if reminder.recurrence != "none" else "no"} for reminder in soon_items]

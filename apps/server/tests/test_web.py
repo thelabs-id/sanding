@@ -165,3 +165,33 @@ def test_mfa_is_ip_throttled(client, session):
         assert "Too many attempts" in r.text
     finally:
         web._ip_failures.clear()
+
+
+def test_post_restore_revokes_sessions_and_robot_access(client, session, monkeypatch):
+    from sanding import cli
+    from sanding.models import Owner
+    owner = make_owner(session, robot_access=True)
+    login(client)
+    cli.post_restore()
+    session.expire_all()
+    owner = session.get(Owner, owner.id)
+    assert not owner.robot_reminder_access and owner.robot_access_approved_at is None
+    assert client.get("/", follow_redirects=False).status_code == 303
+
+
+def test_identity_save_through_the_form(client, session):
+    make_owner(session)
+    login(client)
+    page = client.get("/identity")
+    data = {"name": "Ayu", "locale": "id", "voice_ref": "", "tone": "warm", "humor": "42", "curiosity": "50",
+            "formality": "40", "verbosity": "30", "proactivity": "30", "note": "test", "csrf": csrf_of(page)}
+    r = client.post("/identity", data=data)
+    assert "Saved identity version 2" in r.text and "Ayu" in r.text
+
+
+def test_every_page_renders_for_a_new_owner(client, session):
+    make_owner(session)
+    login(client)
+    for path in ("/", "/reminders", "/identity", "/settings", "/audit"):
+        r = client.get(path)
+        assert r.status_code == 200 and "style=" not in r.text and "<script" not in r.text

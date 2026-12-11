@@ -27,6 +27,8 @@ def occurrence_id(reminder_id: uuid.UUID, scheduled_at: datetime) -> uuid.UUID:
 
 def wall_time(reminder: Reminder) -> time:
     """The local time of day the owner chose, kept across DST transitions."""
+    if reminder.anchor_time is not None:
+        return reminder.anchor_time
     return reminder.first_due_at.astimezone(ZoneInfo(reminder.timezone)).time().replace(tzinfo=None)
 
 
@@ -119,11 +121,16 @@ def expire_stale(session: Session, now: datetime | None = None) -> int:
     return len(result.all())
 
 
-def cancel_open_occurrences(session: Session, reminder: Reminder) -> int:
-    """Cancel occurrences that are still due, e.g. when a reminder is cancelled or rescheduled."""
+def cancel_open_occurrences(session: Session, reminder: Reminder, keep_at: datetime | None = None) -> int:
+    """Cancel occurrences that are still due, e.g. when a reminder is cancelled or rescheduled.
+
+    keep_at spares the occurrence at that instant (it belongs to the new schedule too)."""
+    conditions = [ReminderOccurrence.reminder_id == reminder.id, ReminderOccurrence.state == "due"]
+    if keep_at is not None:
+        conditions.append(ReminderOccurrence.scheduled_at != keep_at)
     result = session.execute(
         update(ReminderOccurrence)
-        .where(ReminderOccurrence.reminder_id == reminder.id, ReminderOccurrence.state == "due")
+        .where(*conditions)
         .values(state="cancelled")
         .returning(ReminderOccurrence.id)
     )

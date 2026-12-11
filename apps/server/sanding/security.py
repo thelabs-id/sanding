@@ -13,6 +13,7 @@ from .config import settings
 from .scheduling import utcnow
 
 MAX_FAILED_LOGINS = 5
+MAX_PASSWORD = 1024  # the console accepts at most this many characters
 LOCKOUT = timedelta(minutes=15)
 _hasher = PasswordHasher()
 # A real hash to compare against when the username is unknown, so both paths cost the same.
@@ -20,8 +21,8 @@ _DUMMY_HASH = _hasher.hash(secrets.token_urlsafe(16))
 
 
 def hash_password(password: str) -> str:
-    if len(password) < 12:
-        raise ValueError("Password must be at least 12 characters.")
+    if not 12 <= len(password) <= MAX_PASSWORD:
+        raise ValueError(f"Password must be 12-{MAX_PASSWORD} characters.")
     return _hasher.hash(password)
 
 
