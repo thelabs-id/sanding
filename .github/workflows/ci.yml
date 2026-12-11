@@ -63,9 +63,8 @@ jobs:
       run:
         working-directory: apps/server
     env:
+      # Tests set their own fake keys in conftest.py; migrations need none.
       BASE_URL: postgresql+psycopg://sanding:ci-only@127.0.0.1:5432
-      SANDING_SECRET_KEY: ci-secret-key-not-used-anywhere
-      SANDING_DATA_KEY: tKJhW6aJm1Ue0yF3zTq8nJ0yJ0vZ1x2ZcGx1bV8o3Pk=
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }

@@ -22,7 +22,7 @@ In the [factory voice experiment](FACTORY-VOICE-MCP.md), the factory service han
 | Runaway cost | Per-owner and capability budgets, concurrency/time limits | Exhausted budget prevents nonessential calls |
 | Physical motion hazard | Local bounds and stop override | Hardware test |
 | Data loss | Encrypted offsite backup and restore drills | RPO/RTO measurement |
-| Supply-chain compromise | Lock dependencies, review updates and upstream notices, secret scanning | CI checks and release review |
+| Supply-chain compromise | Lock dependencies, review updates and upstream notices, secret scanning | CI (gitleaks secret scan, pip-audit, pinned actions and images, Dependabot) and release review |
 
 ## Identity and authorization
 Console uses authenticated owner sessions and MFA through a maintained implementation. Devices authenticate separately and cannot call management endpoints. Deny by default and validate scope, grant, arguments, risk, budget and approval at execution. Approval binds canonical action hash, owner, workspace, capability, arguments, expiry and single-use nonce. A console deep link may open the approval screen. It conveys no authorization. Consequential writes require fresh authentication and approval. Autonomous financial transactions and unrestricted computer control are outside the MVP.

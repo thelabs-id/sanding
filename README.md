@@ -115,6 +115,10 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   with rclone. A restore drill decrypts the newest backup into a throwaway
   database. A `post-restore` step signs out every session and switches robot
   access off until the owner approves it again.
+- **Continuous integration.** Every push to `main` and every pull request runs
+  lint (ruff, ShellCheck), the full test suite on PostgreSQL, migration up and
+  down checks, an image build, a secret scan of the whole history and a
+  dependency audit. Dependabot proposes updates weekly.
 
 ### Measured in R0
 
@@ -217,7 +221,11 @@ cd apps/server
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[test]"
 SANDING_TEST_DATABASE_URL=postgresql+psycopg://sanding:sanding@localhost:5432/sanding_test pytest
+pip install -e ".[dev]" && ruff check .   # the same lint CI runs
 ```
+
+CI runs these checks on every pull request; see
+[DEPLOYMENT.md](docs/DEPLOYMENT.md#continuous-integration).
 
 ## Privacy and security
 

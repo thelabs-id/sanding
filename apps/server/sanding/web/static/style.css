@@ -387,9 +387,12 @@ details.archive .list-row { color: var(--fg-2); }
 
 /* Memory */
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.search { display: flex; gap: var(--s3); align-items: stretch; margin: 0 0 var(--s4); }
-.search a { align-self: center; }
-.search input { flex: 1; min-width: 0; }
+.memory-search { display: grid; gap: var(--s3); margin: 0 0 var(--s8); padding-bottom: var(--s6); border-bottom: 1px solid var(--rule); }
+.search-label { font: 400 0.6875rem/1.2 var(--mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--fg-3); }
+.search-row { display: flex; gap: var(--s4); align-items: stretch; }
+.search-row input { flex: 1; min-width: 0; }
+.search-row button { padding-inline: var(--s6); }
+.search-result { font-size: 0.875rem; color: var(--fg-2); }
 .pending { margin-bottom: var(--s8); }
 .callout.warn { color: var(--fg); margin-bottom: var(--s6); }
 .callout.warn::before { background: var(--refuse); }
