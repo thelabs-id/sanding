@@ -496,6 +496,7 @@ def memory_create(request: Request, text: str = Form(""), private: str = Form(""
     try:
         _, created = memory.create_memory(session, owner, text, robot_visible=private != "on")
     except (ValueError, memory.LedgerUnavailable) as error:
+        session.rollback()  # a failed change must not be committed by the request
         flash(request, str(error), "error")
         return back("/memory")
     flash(request, "Remembered." if created else "That was already remembered; it's confirmed now.")
@@ -521,6 +522,7 @@ def memory_edit(request: Request, memory_id: str, text: str = Form(""), private:
     except services.NotFound:
         raise HTTPException(404, "Memory not found.")
     except (ValueError, memory.LedgerUnavailable) as error:
+        session.rollback()  # e.g. the row was flushed but its ledger entry could not be written
         flash(request, str(error), "error")
         return back(f"/memory/{memory_id}")
     flash(request, "Saved.")
@@ -548,6 +550,7 @@ def memory_delete(request: Request, memory_id: str, csrf: str = Form(""), owner=
     except services.NotFound:
         raise HTTPException(404, "Memory not found.")
     except memory.LedgerUnavailable as error:
+        session.rollback()
         flash(request, str(error), "error")
         return back("/memory")
     flash(request, "Deleted. It stays deleted even if an older backup is restored.")

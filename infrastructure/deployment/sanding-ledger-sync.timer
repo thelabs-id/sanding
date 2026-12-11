@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile the Sanding ledger offsite copy every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=15min
+Unit=sanding-ledger-sync.service
+
+[Install]
+WantedBy=timers.target

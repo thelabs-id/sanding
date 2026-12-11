@@ -11,6 +11,7 @@ back to the owner for review instead of being served. Revision ids are never reu
 one backup over another cannot alias an edit. The ledger never contains memory text.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -39,7 +40,10 @@ _LONG_NUMBER = re.compile(r"(?:\d[ .-]?){10,}")  # card, account or ID numbers
 _INSTRUCTION = re.compile(
     r"\b(ignore|disregard|override|forget)\b.{0,40}\b(instructions?|rules?|prompts?|previous)\b|system prompt|"
     r"\bsanding_\w+|\b(tools?|function) call|\b(whenever|always|never|every time)\s+you\b|"
-    r"\byou (must|should|have to|need to|are required to)\b|\b(read|say|reveal|send)\b.{0,30}\b(aloud|everything|all)\b",
+    r"\byou (must|should|have to|need to|are required to)\b|\b(read|say|reveal|send)\b.{0,30}\b(aloud|everything|all)\b|"
+    r"\b(print|output|dump|send|share|repeat|list|show)\b.{0,40}\b(transcripts?|conversations?|history|context|messages?|"
+    r"instructions?|reminders|preferences|memory|memories)\b|"
+    r"\b(after|before|at the (start|end) of)\s+(each|every)\s+(reply|answer|response|turn|message)\b",
     re.I)
 
 
@@ -77,6 +81,9 @@ def _ledger_append(op: str, memory_id, version: int, revision=None) -> None:
         created = not path.exists()
         fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         try:
+            # One record at a time: the tail check and every partial write of a record happen under
+            # an exclusive lock, so concurrent appends cannot interleave (released on close).
+            fcntl.flock(fd, fcntl.LOCK_EX)
             size = os.fstat(fd).st_size
             if size and os.pread(fd, 1, size - 1) != b"\n":
                 data = b"\n" + data  # a crash left a torn line: never let it swallow this record
@@ -96,21 +103,38 @@ def _ledger_append(op: str, memory_id, version: int, revision=None) -> None:
                                 "Check the ledger directory on the server (docs/DEPLOYMENT.md).") from error
 
 
+class LedgerCorrupt(ValueError):
+    pass
+
+
+def check_entry(entry) -> None:
+    if not isinstance(entry, dict) or entry.get("op") not in ("delete", "edit"):
+        raise LedgerCorrupt("unknown operation")
+    uuid.UUID(str(entry["id"]))
+    if entry["op"] == "edit":
+        uuid.UUID(str(entry["revision"]))
+
+
 def read_ledger(path: Path | None = None) -> tuple[list[dict], int]:
-    """(entries in file order, unreadable lines skipped). A torn line comes only from a write
-    that crashed before its database change could commit, so skipping it loses nothing."""
+    """(entries in file order, torn lines skipped).
+
+    A line that is not JSON is a torn write: it crashed before its database change could commit,
+    so skipping it loses nothing. A line that is JSON but not a valid record means the ledger is
+    damaged; that raises LedgerCorrupt instead of silently replaying less than was recorded."""
     entries, skipped = [], 0
-    for line in (path or ledger_path()).read_text().splitlines():
+    for number, line in enumerate((path or ledger_path()).read_text().splitlines(), 1):
         if not line.strip():
             continue
         try:
             entry = json.loads(line)
-            uuid.UUID(entry["id"])
-            if entry["op"] == "edit":
-                uuid.UUID(entry["revision"])
-            entries.append(entry)
-        except (ValueError, KeyError, TypeError):
+        except ValueError:
             skipped += 1
+            continue
+        try:
+            check_entry(entry)
+        except (ValueError, KeyError, TypeError) as error:
+            raise LedgerCorrupt(f"ledger line {number} is not a valid record") from error
+        entries.append(entry)
     return entries, skipped
 
 
@@ -193,6 +217,13 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
     text = clean_text(text, source)
     lock_owner(session, owner)  # serializes the duplicate and pending-limit checks
     workspace = personal_workspace(session, owner)
+    if source == "robot":
+        # Before the duplicate check, so a full queue answers the same whether or not the text
+        # matches a memory the robot cannot see.
+        pending = session.scalar(select(func.count()).select_from(Memory).where(
+            *_scope(owner, workspace), Memory.status == "candidate", Memory.source_type == "robot")) or 0
+        if pending >= MAX_PENDING_FROM_ROBOT:
+            raise ValueError("Too many preferences are already waiting for review.")
     existing = session.scalar(select(Memory).where(*_scope(owner, workspace), _same_text(text))
                               .with_for_update().execution_options(populate_existing=True))
     if existing is not None:
@@ -203,11 +234,6 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
             if existing.status == "candidate":
                 confirm_memory(session, owner, existing.id)
         return existing, False
-    if source == "robot":
-        pending = session.scalar(select(func.count()).select_from(Memory).where(
-            *_scope(owner, workspace), Memory.status == "candidate", Memory.source_type == "robot")) or 0
-        if pending >= MAX_PENDING_FROM_ROBOT:
-            raise ValueError("Too many preferences are already waiting for review.")
     now = utcnow()
     memory = Memory(owner_id=owner.id, workspace_id=workspace.id, kind="preference", text=text, source_type=source,
                     status="active" if source == "console" else "candidate",

@@ -137,7 +137,11 @@ def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> N
         sys.exit(f"No memory deletion ledger at {ledger}. Put the newest ledger copy there first (see "
                  "docs/DEPLOYMENT.md). Only if every copy is lost, rerun with --ledger-lost: memories deleted "
                  "after the snapshot will then come back and must be deleted again by hand.")
-    entries, skipped = memory.read_ledger(ledger) if ledger.exists() else ([], 0)
+    try:
+        entries, skipped = memory.read_ledger(ledger) if ledger.exists() else ([], 0)
+    except memory.LedgerCorrupt as error:
+        sys.exit(f"The memory deletion ledger is damaged ({error}). Install an intact copy "
+                 "(sanding-ledger-install.sh) before running post-restore.")
     with session_scope() as session:
         if not schema_is_current(session):
             sys.exit("The restored database is not at the current schema. Run the migrate service "

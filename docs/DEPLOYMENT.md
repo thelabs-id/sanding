@@ -42,7 +42,7 @@ docker compose up -d          # migrate runs first; api, worker and mcp wait for
 docker compose ps
 curl -s http://127.0.0.1:8000/readyz
 ```
-Install `infrastructure/deployment/Caddyfile` as `/etc/caddy/Caddyfile` and reload Caddy. Install the backup unit and timer, and the ledger sync path and service, from `infrastructure/deployment/` into `/etc/systemd/system/`. Then enable them with `systemctl enable --now sanding-backup.timer sanding-ledger-sync.path`.
+Install `infrastructure/deployment/Caddyfile` as `/etc/caddy/Caddyfile` and reload Caddy. Install the backup unit and timer, and the ledger sync path, service and timer, from `infrastructure/deployment/` into `/etc/systemd/system/`. Then enable them with `systemctl enable --now sanding-backup.timer sanding-ledger-sync.path sanding-ledger-sync.timer`.
 
 ## Owner account
 ```sh
@@ -70,7 +70,7 @@ echo 'OFFSITE_REMOTE=<remote>:<bucket-or-folder>' > /etc/sanding/backup.env
 chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
 ```
 - `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk), keeps 30 days locally and offsite. Each run also writes an encrypted copy of the memory deletion ledger (`sanding-<stamp>.ledger.age`). It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
-- `sanding-ledger-sync.path` runs `sanding-ledger-sync.sh` whenever the ledger changes. The script writes an encrypted `sanding-ledger-latest.age` with a checksum, locally and offsite, so a deletion is offsite within seconds and doesn't wait for the nightly backup. Until an offsite remote is configured, it exits 3 and the unit shows failed.
+- `sanding-ledger-sync.path` runs `sanding-ledger-sync.sh` whenever the ledger changes, so a deletion is offsite within seconds and doesn't wait for the nightly backup. A failed upload retries every minute, and `sanding-ledger-sync.timer` reconciles every 15 minutes. Each copy is a new `sanding-<stamp>.ledger.age` with its checksum and is never overwritten. The checksum uploads first, so a half-finished upload leaves an incomplete pair that restore skips, and older good copies stay intact. Until an offsite remote is configured, the script exits 3 and the unit shows failed. Watch `systemctl status sanding-ledger-sync.service`: while it is failing, deletions since the last good copy exist only on this VPS.
 - `sanding-restore-drill.sh <private-key-file> [backup]` decrypts the newest backup into a throwaway container and prints row counts and the schema version. Run it after setup and after each schema change, then remove the key file from the VPS.
 - To restore for real:
   1. On a new host, first restore the environment files, including `SANDING_DATA_KEY` from its own offline copy (it is not in the backup, and post-restore needs it). Stop `api`, `worker` and `mcp`. Restore into an **empty** database and stop at the first error. An older dump restored over a newer schema leaves tables behind:
@@ -79,8 +79,8 @@ chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
      docker compose exec -T postgres dropdb -U sanding sanding && docker compose exec -T postgres createdb -U sanding sanding
      age --decrypt -i <key> <backup>.dump.age | docker compose exec -T postgres pg_restore -U sanding -d sanding --no-owner --exit-on-error
      ```
-  2. Bring the restored schema up to date: `docker compose run --rm migrate` (runs `alembic upgrade head`).
-  3. If the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived, keep it. Otherwise install the **newest** copy, normally `sanding-ledger-latest.age` from the offsite store (not the copy from the snapshot's night): `infrastructure/backup/sanding-ledger-install.sh <key> sanding-ledger-latest.age`. The script checks the checksum and decrypts to a temporary file. It replaces the ledger only after a complete, readable decryption.
+  2. If the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived, keep it. Otherwise download the offsite folder and install the newest verified copy: `infrastructure/backup/sanding-ledger-install.sh <key> <downloaded-folder>`. The script picks the newest `sanding-*.ledger.age` whose checksum matches, skipping incomplete pairs. It decrypts to a temporary file and checks every record, then replaces the ledger only after a complete, valid decryption. It also creates the ledger directory, which the next step's `migrate` container needs.
+  3. Bring the restored schema up to date: `docker compose run --rm migrate` (runs `alembic upgrade head`).
   4. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema or without the ledger (`--ledger-lost` overrides that only when every copy is gone). It purges memories deleted after the snapshot and sends memories edited after it back for review. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
   5. Unless you kept them, set new credentials: `docker compose run --rm -it migrate python -m sanding.cli set-password <username>` and `... reset-mfa <username>`.
   6. Start the services and verify identity, reminders and memory in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
