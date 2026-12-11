@@ -14,7 +14,8 @@ source=local      # local: from the VPS backup folder; supplied: a copy brought 
 drilling=0        # a usage error is not a failed drill
 name="sanding-restore-drill-$$"
 record() {
-  local args=(--seconds "$(( ${ended:-$(date +%s)} - started ))" --source "$source")
+  local finished=${ended:-$(date +%s)}
+  local args=(--seconds "$(( finished - started ))" --finished-at "$finished" --source "$source")
   [ -n "$backup_age" ] && args+=(--backup-age-seconds "$backup_age")
   [ "$1" = failed ] && args+=(--failed)
   local command=(docker compose --project-directory "$SANDING_APP_DIR" exec -T api python -m sanding.cli record-drill

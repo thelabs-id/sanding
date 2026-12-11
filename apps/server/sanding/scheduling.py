@@ -171,6 +171,9 @@ def cancel_open_occurrences(session: Session, reminder: Reminder, keep_at: datet
 
 def cancel_pending(session: Session, reminder: Reminder) -> int:
     """Cancelling a reminder cancels its pending occurrences."""
+    from .measures import preserve_overdue
+
+    preserve_overdue(session, reminder, utcnow())  # before the cursor, the only trace of its misses, is cleared
     reminder.status = "cancelled"
     reminder.next_due_at = None
     return cancel_open_occurrences(session, reminder)

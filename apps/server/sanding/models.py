@@ -256,3 +256,21 @@ class VoiceTrial(Base):
     reply_ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
     note: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     created_at: Mapped[datetime] = _created()
+
+
+class MissedDispatch(Base):
+    """A due instant that was never recorded and whose reminder was then cancelled or rescheduled (NFR-02).
+
+    The reminder's cursor is the only trace of an unrecorded instant; this keeps the miss in the
+    measurement when the owner cleans up a stuck reminder.
+    """
+
+    __tablename__ = "missed_dispatches"
+    __table_args__ = (UniqueConstraint("reminder_id", "scheduled_at", name="uq_missed_dispatch"),)
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    reminder_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("reminders.id", ondelete="SET NULL"))
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    abandoned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from sanding import measures, scheduling, services, worker
-from sanding.models import AuditEvent, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
+from sanding.models import AuditEvent, MissedDispatch, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
 from sanding.web.app import QuietHealthProbes
 
 from .conftest import make_owner
@@ -343,7 +343,9 @@ def test_recovery_gate(session, seconds, age, passed, state):
 def test_record_drill_rejects_future_backups_and_unknown_sources(session):
     measures.record_drill(session, 30, -600, True)
     session.commit()
-    assert session.scalar(select(AuditEvent)).detail == {"seconds": 30, "backup_age_seconds": None, "source": "local"}
+    detail = session.scalar(select(AuditEvent)).detail
+    assert detail.pop("finished_at") > 0
+    assert detail == {"seconds": 30, "backup_age_seconds": None, "source": "local"}
     with pytest.raises(ValueError):
         measures.record_drill(session, 30, 60, True, "offsite?")
 
@@ -431,3 +433,62 @@ def test_successful_health_probes_stay_out_of_the_access_log():
     assert not quiet.filter(record("/readyz?x=1", 200))
     assert quiet.filter(record("/readyz", 503))        # a failing probe is still logged
     assert quiet.filter(record("/memory", 200))
+
+
+def stuck_daily(session, owner, since):
+    reminder = add_reminder(session, owner, created_at=since - timedelta(days=1), next_due_at=since)
+    reminder.first_due_at = since
+    session.commit()
+    return reminder
+
+
+def test_cleaning_up_a_stuck_reminder_keeps_its_misses(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    healthy(session, minutes(now.replace(second=0, microsecond=0) - timedelta(days=3), 3 * 24 * 60 + 2))
+    cancelled = stuck_daily(session, owner, now - timedelta(days=1, minutes=10))    # 2 missed instants
+    rescheduled = stuck_daily(session, owner, now - timedelta(hours=2))              # 1 missed instant
+    assert measures.dispatch(session, owner, now, days=7).unrecorded == 3
+
+    services.cancel_reminder(session, owner, cancelled.id)
+    services.update_reminder(session, owner, rescheduled.id, title="Stretch", notes="", recurrence="daily",
+                             due_at=now + timedelta(days=1), speak_in_quiet_hours=False)
+    session.commit()
+    after = datetime.now(UTC)
+    d = measures.dispatch(session, owner, after, days=7)
+    assert (d.counted, d.unrecorded, d.on_time) == (3, 3, 0)             # the misses stay
+    assert all(not recorded for _, _, recorded in d.late)
+
+
+def test_cancelling_before_the_deadline_creates_no_miss(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    reminder = stuck_daily(session, owner, now - timedelta(seconds=20))    # due, but still inside its 60 s
+    services.cancel_reminder(session, owner, reminder.id)
+    session.commit()
+    assert session.scalars(select(MissedDispatch)).all() == []
+
+
+def test_a_kept_miss_that_was_recorded_counts_once(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    due = (now - timedelta(minutes=30)).replace(second=0, microsecond=0)
+    healthy(session, minutes(due - 10 * MIN, 41))
+    reminder = stuck_daily(session, owner, due)
+    occur(session, reminder, due, 5)                                       # recorded, cursor not yet moved
+    session.commit()
+    services.cancel_reminder(session, owner, reminder.id)
+    session.commit()
+    assert session.scalars(select(MissedDispatch)).all() == []           # nothing to keep: it was recorded
+    d = measures.dispatch(session, owner, datetime.now(UTC), days=7)
+    assert (d.counted, d.on_time) == (1, 1)
+
+
+def test_a_replayed_older_drill_never_hides_a_newer_one(session):
+    now = int(datetime.now(UTC).timestamp())
+    measures.record_drill(session, 600, 3600, False, finished_at=now - 600)    # the newer drill failed
+    measures.record_drill(session, 600, 3600, True, finished_at=now - 7200)    # an older pass, replayed later
+    session.commit()
+    assert measures.recovery_gate(measures.drills(session)[0]).state == "misses"
+    with pytest.raises(ValueError, match="future"):
+        measures.record_drill(session, 600, 3600, True, finished_at=now + 3600)

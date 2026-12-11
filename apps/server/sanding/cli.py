@@ -7,7 +7,7 @@
   python -m sanding.cli generate-keys
   python -m sanding.cli post-restore
   python -m sanding.cli report USERNAME [--days 30]
-  python -m sanding.cli record-drill --seconds N [--backup-age-seconds S] [--source local|supplied] [--failed]
+  python -m sanding.cli record-drill --seconds N [--backup-age-seconds S] [--source local|supplied] [--finished-at T] [--failed]
 
 Passwords are read from the terminal (or SANDING_NEW_PASSWORD for automation).
 The TOTP secret is printed once; add it to an authenticator app.
@@ -78,6 +78,7 @@ def main() -> None:
     drill.add_argument("--backup-age-seconds", type=int, help="age of the restored backup, from its file name")
     drill.add_argument("--source", choices=("local", "supplied"), default="local",
                        help="local: from the VPS backup folder; supplied: a copy brought in, e.g. from offsite")
+    drill.add_argument("--finished-at", type=int, help="Unix time the drill finished (the script always passes it)")
     drill.add_argument("--failed", action="store_true")
     args = parser.parse_args()
 
@@ -92,7 +93,8 @@ def main() -> None:
 
     if args.command == "record-drill":
         with session_scope() as session:
-            measures.record_drill(session, args.seconds, args.backup_age_seconds, not args.failed, args.source)
+            measures.record_drill(session, args.seconds, args.backup_age_seconds, not args.failed, args.source,
+                                  args.finished_at)
         print("Restore drill recorded.")
         return
 

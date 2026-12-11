@@ -10,11 +10,11 @@ import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from sqlalchemy import DateTime, case, delete, null, select, union_all
+from sqlalchemy import DateTime, Integer, String, Time, case, cast, delete, func, literal, null, select, union_all
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from .models import AuditEvent, Owner, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
+from .models import AuditEvent, MissedDispatch, Owner, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
 from .scheduling import anchor_of, next_after
 
 VOICE_TARGET_P95 = 5.0          # NFR-01: seconds, end of utterance to first substantive audible reply
@@ -146,6 +146,35 @@ class Dispatch:
         return self.on_time / self.counted if self.counted else None
 
 
+def preserve_overdue(session: Session, reminder: Reminder, now: datetime) -> int:
+    """Keep the unrecorded, past-deadline instants of a reminder about to be cancelled or rescheduled.
+
+    Called before the cursor (next_due_at) is overwritten: it is the only trace of those misses.
+    Instants still inside their deadline are not misses yet and are not kept.
+    """
+    if reminder.status != "active" or reminder.next_due_at is None:
+        return 0
+    deadline = now - timedelta(seconds=DISPATCH_TARGET_SECONDS)
+    horizon = now - timedelta(days=UPTIME_KEEP_DAYS)
+    anchor = anchor_of(reminder.anchor_time, reminder.first_due_at, reminder.timezone)
+    instants, due = [], reminder.next_due_at
+    for _ in range(WALK_LIMIT):
+        if due is None or due >= deadline:
+            break
+        if due >= horizon and due >= reminder.created_at:
+            instants.append(due)
+        due = next_after(due, reminder.recurrence, reminder.timezone, anchor)
+    if not instants:
+        return 0
+    recorded = set(session.scalars(select(ReminderOccurrence.scheduled_at).where(
+        ReminderOccurrence.reminder_id == reminder.id, ReminderOccurrence.scheduled_at.in_(instants))))
+    rows = [{"owner_id": reminder.owner_id, "workspace_id": reminder.workspace_id, "reminder_id": reminder.id,
+             "scheduled_at": i, "abandoned_at": now} for i in instants if i not in recorded]
+    if rows:
+        session.execute(insert(MissedDispatch).on_conflict_do_nothing(constraint="uq_missed_dispatch"), rows)
+    return len(rows)
+
+
 def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispatch:
     """Due instants in whole minutes of the window, judged once their deadline's minute has closed.
 
@@ -156,28 +185,39 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
     start = minute_of(now) - timedelta(days=days)
     # A deadline falling in the minute in progress is not judged: that minute's evidence is incomplete.
     cutoff = minute_of(now) - timedelta(seconds=DISPATCH_TARGET_SECONDS)
-    reminder_cols = (Reminder.id, Reminder.created_at, Reminder.recurrence, Reminder.timezone, Reminder.anchor_time,
-                     Reminder.first_due_at)
-    recorded = (select(ReminderOccurrence.scheduled_at.label("due"), ReminderOccurrence.recorded_at.label("rec"),
-                       *reminder_cols)
+    no_time = null().cast(DateTime(timezone=True))
+    no_text = null().cast(String)
+    schedule = (Reminder.recurrence, Reminder.timezone, Reminder.anchor_time, Reminder.first_due_at)
+    recorded = (select(literal("recorded").label("kind"), ReminderOccurrence.scheduled_at.label("due"),
+                       ReminderOccurrence.recorded_at.label("at"), Reminder.id, Reminder.created_at, *schedule)
                 .join(Reminder, Reminder.id == ReminderOccurrence.reminder_id)
                 .where(ReminderOccurrence.owner_id == owner.id, ReminderOccurrence.scheduled_at >= start,
                        ReminderOccurrence.scheduled_at < cutoff))
     # next_due_at is the first instant the worker has not recorded yet, so for an active reminder
     # every instant from it up to the cutoff is outstanding, even when it lies before the window.
-    outstanding = (select(Reminder.next_due_at.label("due"), null().cast(DateTime(timezone=True)).label("rec"),
-                          *reminder_cols)
+    outstanding = (select(literal("outstanding"), Reminder.next_due_at, no_time, Reminder.id, Reminder.created_at,
+                          *schedule)
                    .where(Reminder.owner_id == owner.id, Reminder.status == "active",
                           Reminder.next_due_at.is_not(None), Reminder.next_due_at < cutoff))
+    # Misses kept when a stuck reminder was cancelled or rescheduled (preserve_overdue).
+    missed = (select(literal("missed"), MissedDispatch.scheduled_at, MissedDispatch.abandoned_at,
+                     MissedDispatch.reminder_id, MissedDispatch.scheduled_at, no_text, no_text,
+                     null().cast(Time), no_time)
+              .where(MissedDispatch.owner_id == owner.id, MissedDispatch.scheduled_at >= start,
+                     MissedDispatch.scheduled_at < cutoff))
     # One statement, one snapshot: a tick committing between two reads cannot drop an occurrence.
-    rows = session.execute(union_all(recorded, outstanding)).all()
+    rows = session.execute(union_all(recorded, outstanding, missed)).all()
     items, seen, result = [], set(), Dispatch()
-    for due, rec, reminder_id, created, *_ in rows:
-        if rec is not None:
-            items.append((due, rec, created))
+    for kind, due, at, reminder_id, created, *_ in rows:
+        if kind == "recorded":
+            items.append((due, at, created, at))
             seen.add((reminder_id, due))
-    for due, rec, reminder_id, created, recurrence, tz_name, anchor_time, first_due in rows:
-        if rec is not None:
+    for kind, due, at, reminder_id, created, *_ in rows:
+        if kind == "missed" and (reminder_id is None or (reminder_id, due) not in seen):
+            items.append((due, None, created, at))  # late until it was abandoned
+            seen.add((reminder_id, due))
+    for kind, due, _at, reminder_id, created, recurrence, tz_name, anchor_time, first_due in rows:
+        if kind != "outstanding":
             continue
         anchor = anchor_of(anchor_time, first_due, tz_name)
         for _ in range(WALK_LIMIT):
@@ -185,7 +225,7 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
                 break
             # An edit can move the cursor back onto an instant that is already recorded: count it once.
             if due >= start and (reminder_id, due) not in seen:
-                items.append((due, None, created))
+                items.append((due, None, created, now))
             due = next_after(due, recurrence, tz_name, anchor)
         else:
             result.incomplete = True
@@ -202,11 +242,11 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
         return False
 
     delays = []
-    for due, rec, created in items:
+    for due, rec, created, ended in items:
         if due < created:
             result.excluded_backdated += 1
             continue
-        delay = ((rec or now) - due).total_seconds()
+        delay = (ended - due).total_seconds()
         on_time = rec is not None and delay <= DISPATCH_TARGET_SECONDS
         if not on_time and scheduler_down(due):
             result.excluded_downtime += 1
@@ -295,20 +335,29 @@ def voice(session: Session, owner: Owner, now: datetime, days: int) -> list[Voic
 # --- NFR-04: recovery -------------------------------------------------------------
 
 def drills(session: Session, limit: int = 10) -> list[AuditEvent]:
+    """Newest drill first by when the drill finished, not when its result was saved: a result
+    replayed later never hides a newer drill."""
+    finished = func.coalesce(AuditEvent.detail["finished_at"].as_integer(),
+                             cast(func.extract("epoch", AuditEvent.at), Integer))
     return list(session.scalars(select(AuditEvent).where(AuditEvent.action == DRILL)
-                                .order_by(AuditEvent.at.desc()).limit(limit)))
+                                .order_by(finished.desc(), AuditEvent.at.desc()).limit(limit)))
 
 
 def record_drill(session: Session, seconds: int, backup_age_seconds: int | None, passed: bool,
-                 source: str = "local") -> None:
+                 source: str = "local", finished_at: int | None = None) -> None:
+    from .scheduling import utcnow
     from .services import audit
 
     if source not in ("local", "supplied"):
         raise ValueError("source must be 'local' or 'supplied'")
+    now = int(utcnow().timestamp())
+    finished_at = now if finished_at is None else int(finished_at)
+    if not 0 < finished_at <= now + 300:
+        raise ValueError("finished_at must be a Unix time that is not in the future")
     if backup_age_seconds is not None and backup_age_seconds < 0:
         backup_age_seconds = None  # a backup from the future is not evidence
     audit(session, actor="system", action=DRILL, outcome="ok" if passed else "failed", seconds=max(int(seconds), 0),
-          backup_age_seconds=backup_age_seconds, source=source)
+          backup_age_seconds=backup_age_seconds, source=source, finished_at=finished_at)
 
 
 def drill_age_hours(event: AuditEvent) -> float | None:
