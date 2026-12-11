@@ -1,5 +1,6 @@
 """Reminder scheduling rules: deterministic, inference-free and idempotent (PRO-01, TASK-01)."""
 
+import logging
 import uuid
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from .models import Owner, Reminder, ReminderOccurrence
 
+log = logging.getLogger("sanding.scheduling")
 OCCURRENCE_NAMESPACE = uuid.UUID("5a2c1f3e-8d4b-4c6e-9f1a-53414e44494e")
 ONE_OFF_EXPIRY = timedelta(hours=12)
 MAX_CATCH_UP = 1000
@@ -47,16 +49,19 @@ def next_after(scheduled_at: datetime, recurrence: str, tz_name: str, anchor: ti
     # The intended calendar date is the one whose anchor time produced this instant. A DST gap can
     # push an occurrence past midnight (23:30 -> 00:30 next day); stepping from the normalized date
     # would then skip a day.
-    intended = local.date()
-    for day in (local.date(), local.date() - timedelta(days=1)):
-        if datetime.combine(day, anchor, tzinfo=tz).astimezone(timezone.utc) == scheduled_at.astimezone(timezone.utc):
-            intended = day
-            break
-    candidate = intended + timedelta(days=step)
-    if recurrence == "weekdays":
-        while candidate.weekday() >= 5:
-            candidate += timedelta(days=1)
-    return datetime.combine(candidate, anchor, tzinfo=tz).astimezone(timezone.utc)
+    try:
+        intended = local.date()
+        if datetime.combine(intended, anchor, tzinfo=tz).astimezone(timezone.utc) != scheduled_at:
+            previous = intended - timedelta(days=1)
+            if datetime.combine(previous, anchor, tzinfo=tz).astimezone(timezone.utc) == scheduled_at:
+                intended = previous
+        candidate = intended + timedelta(days=step)
+        if recurrence == "weekdays":
+            while candidate.weekday() >= 5:
+                candidate += timedelta(days=1)
+        return datetime.combine(candidate, anchor, tzinfo=tz).astimezone(timezone.utc)
+    except OverflowError:  # beyond the calendar's range: the series ends
+        return None
 
 
 def expiry_for(scheduled_at: datetime, following: datetime | None) -> datetime:
@@ -86,35 +91,46 @@ def record_due(session: Session, now: datetime | None = None, limit: int = 100) 
     ).all()
     recorded = 0
     for reminder in reminders:
-        owner = session.get(Owner, reminder.owner_id)
-        anchor = wall_time(reminder)
-        scheduled = reminder.next_due_at
-        for _ in range(MAX_CATCH_UP):
-            following = next_after(scheduled, reminder.recurrence, reminder.timezone, anchor)
-            expires = expiry_for(scheduled, following)
-            result = session.execute(
-                insert(ReminderOccurrence)
-                .values(
-                    id=occurrence_id(reminder.id, scheduled),
-                    reminder_id=reminder.id,
-                    owner_id=reminder.owner_id,
-                    workspace_id=reminder.workspace_id,
-                    scheduled_at=scheduled,
-                    recorded_at=now,
-                    expires_at=expires,
-                    state="due" if expires > now else "expired",
-                    in_quiet_hours=in_quiet_hours(scheduled, owner.timezone, owner.quiet_start, owner.quiet_end),
-                )
-                .on_conflict_do_nothing(index_elements=["id"])
-                .returning(ReminderOccurrence.id)
+        # One reminder that cannot be scheduled must never stall the others, expiry or the heartbeat.
+        try:
+            with session.begin_nested():
+                recorded += _record_reminder(session, reminder, now)
+        except Exception:
+            log.exception("could not record reminder %s; skipping it this tick", reminder.id)
+    return recorded
+
+
+def _record_reminder(session: Session, reminder: Reminder, now: datetime) -> int:
+    recorded = 0
+    owner = session.get(Owner, reminder.owner_id)
+    anchor = wall_time(reminder)
+    scheduled = reminder.next_due_at
+    for _ in range(MAX_CATCH_UP):
+        following = next_after(scheduled, reminder.recurrence, reminder.timezone, anchor)
+        expires = expiry_for(scheduled, following)
+        result = session.execute(
+            insert(ReminderOccurrence)
+            .values(
+                id=occurrence_id(reminder.id, scheduled),
+                reminder_id=reminder.id,
+                owner_id=reminder.owner_id,
+                workspace_id=reminder.workspace_id,
+                scheduled_at=scheduled,
+                recorded_at=now,
+                expires_at=expires,
+                state="due" if expires > now else "expired",
+                in_quiet_hours=in_quiet_hours(scheduled, owner.timezone, owner.quiet_start, owner.quiet_end),
             )
-            recorded += len(result.all())
-            if following is None or following > now:
-                break
-            scheduled = following
-        reminder.next_due_at = following
-        if following is None:
-            reminder.status = "completed"
+            .on_conflict_do_nothing(index_elements=["id"])
+            .returning(ReminderOccurrence.id)
+        )
+        recorded += len(result.all())
+        if following is None or following > now:
+            break
+        scheduled = following
+    reminder.next_due_at = following
+    if following is None:
+        reminder.status = "completed"
     return recorded
 
 

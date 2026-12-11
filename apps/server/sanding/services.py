@@ -125,6 +125,14 @@ def parse_local_with_wall(value: str, tz_name: str) -> tuple[datetime, time]:
     return local.replace(tzinfo=ZoneInfo(tz_name)).astimezone(timezone.utc), local.time()
 
 
+EARLIEST, LATEST = datetime(2000, 1, 1, tzinfo=timezone.utc), datetime(2100, 1, 1, tzinfo=timezone.utc)
+
+
+def _validate_due(due_at: datetime) -> None:
+    if not EARLIEST <= due_at < LATEST:
+        raise ValueError("Choose a date between 2000 and 2099.")
+
+
 def _validate_reminder(title: str, notes: str, recurrence: str) -> tuple[str, str]:
     title, notes = (title or "").strip(), (notes or "").strip()
     if not 1 <= len(title) <= 200:
@@ -152,6 +160,7 @@ def create_reminder(session: Session, owner: Owner, *, title: str, notes: str, d
                     speak_in_quiet_hours: bool = False, robot_visible: bool = True,
                     wall: time | None = None, now: datetime | None = None) -> Reminder:
     title, notes = _validate_reminder(title, notes, recurrence)
+    _validate_due(due_at)
     if due_at <= (now or utcnow()) - timedelta(minutes=1) and recurrence == "none":
         raise ValueError("A one-time reminder must be in the future.")
     workspace = personal_workspace(session, owner)
@@ -183,6 +192,8 @@ def update_reminder(session: Session, owner: Owner, reminder_id, *, title: str, 
     same_rules = reminder.status == "active" and recurrence == reminder.recurrence and reminder.timezone == owner.timezone
     unchanged = same_rules and (schedule_untouched or (due_at == reminder.next_due_at
                                                        and (wall is None or wall == wall_time(reminder))))
+    if not unchanged:
+        _validate_due(due_at)
     if not unchanged and recurrence == "none" and due_at <= utcnow() - timedelta(minutes=1):
         raise ValueError("A one-time reminder must be in the future.")
     superseded = 0 if unchanged else cancel_open_occurrences(session, reminder, keep_at=due_at)

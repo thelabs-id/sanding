@@ -281,3 +281,42 @@ def test_gap_crossing_midnight_does_not_skip_a_day():
     assert following.astimezone(ZoneInfo(tz)).strftime("%m-%d %H:%M") == "03-29 23:30"
     weekly = scheduling.next_after(due_at, "weekly", tz, t(23, 30))
     assert weekly.astimezone(ZoneInfo(tz)).strftime("%m-%d %H:%M") == "04-04 23:30"
+
+
+def test_calendar_edges_end_the_series_instead_of_crashing():
+    from datetime import time as t
+    assert scheduling.next_after(datetime(1, 1, 1, 12, tzinfo=UTC), "daily", "UTC", t(12)) == datetime(1, 1, 2, 12, tzinfo=UTC)
+    assert scheduling.next_after(datetime(9999, 12, 31, 12, tzinfo=UTC), "daily", "UTC", t(12)) is None
+
+
+def test_reminder_dates_are_bounded(session):
+    owner = make_owner(session)
+    for bad in (datetime(1, 1, 1, tzinfo=UTC), datetime(2100, 1, 1, tzinfo=UTC)):
+        try:
+            services.create_reminder(session, owner, title="x", notes="", recurrence="daily", due_at=bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+
+
+def test_one_broken_reminder_does_not_stall_the_others(session, monkeypatch):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    broken = services.create_reminder(session, owner, title="broken", notes="", recurrence="daily",
+                                      due_at=now - timedelta(minutes=2), now=now - timedelta(minutes=5))
+    services.create_reminder(session, owner, title="fine", notes="", recurrence="none",
+                             due_at=now - timedelta(minutes=1), now=now - timedelta(minutes=5))
+    session.commit()
+    real = scheduling.next_after
+
+    def flaky(scheduled_at, recurrence, tz_name, anchor=None):
+        if recurrence == "daily":
+            raise RuntimeError("boom")
+        return real(scheduled_at, recurrence, tz_name, anchor)
+
+    monkeypatch.setattr(scheduling, "next_after", flaky)
+    assert scheduling.record_due(session) == 1
+    session.commit()
+    assert [r.title for _, r in services.due_now(session, owner)] == ["fine"]
+    session.refresh(broken)
+    assert broken.status == "active" and broken.next_due_at is not None
