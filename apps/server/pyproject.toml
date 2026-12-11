@@ -42,7 +42,7 @@ testpaths = ["tests"]
 # Every function body is checked, annotated or not; Any must not leak out of typed functions.
 # Not --strict: annotating every helper would be churn without finding bugs.
 files = ["sanding"]
-python_version = "3.13"
+python_version = "3.12"  # the declared minimum (requires-python)
 check_untyped_defs = true
 strict_equality = true
 warn_return_any = true

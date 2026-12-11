@@ -79,7 +79,7 @@ jobs:
           pip install --no-deps .
       - name: Type check (mypy, against the locked dependencies)
         run: |
-          pip install mypy==2.4.1 types-qrcode==8.2.0.20261205
+          pip install -c requirements.lock mypy==2.4.1 types-qrcode==8.2.0.20261205
           mypy
       - name: Migrations upgrade, drift check, downgrade, upgrade
         run: |
