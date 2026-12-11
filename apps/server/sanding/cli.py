@@ -68,8 +68,6 @@ def main() -> None:
     restore = sub.add_parser("post-restore", help="run after restoring a backup, before starting api and mcp")
     restore.add_argument("--keep-credentials", action="store_true",
                          help="keep restored passwords and authenticator secrets (only if none changed since the snapshot)")
-    restore.add_argument("--ledger-lost", action="store_true",
-                         help="run without a memory deletion ledger (only if every copy is lost)")
     args = parser.parse_args()
 
     if args.command == "generate-keys":
@@ -78,7 +76,7 @@ def main() -> None:
         return
 
     if args.command == "post-restore":
-        post_restore(keep_credentials=args.keep_credentials, ledger_lost=args.ledger_lost)
+        post_restore(keep_credentials=args.keep_credentials)
         return
 
     # Prompt before opening a transaction, so no row lock is held while waiting for the operator.
@@ -122,7 +120,7 @@ def schema_is_current(session) -> bool:
     return session.execute(text("select version_num from alembic_version")).scalar() == head
 
 
-def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> None:
+def post_restore(keep_credentials: bool = False) -> None:
     """After restoring a backup: nothing revoked, rotated or deleted after the snapshot may come back.
 
     Reapplies the memory deletion ledger (MEM-02), signs out every session (including cookies
@@ -133,12 +131,11 @@ def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> N
     from . import memory
 
     ledger = memory.ledger_path()
-    if not ledger.exists() and not ledger_lost:
-        sys.exit(f"No memory deletion ledger at {ledger}. Put the newest ledger copy there first (see "
-                 "docs/DEPLOYMENT.md). Only if every copy is lost, rerun with --ledger-lost: memories deleted "
-                 "after the snapshot will then come back and must be deleted again by hand.")
+    if not ledger.exists():
+        sys.exit(f"No memory deletion ledger at {ledger}. Install the copies with sanding-ledger-install.sh "
+                 "(see docs/DEPLOYMENT.md); if every copy is lost, run it with --none.")
     try:
-        entries, skipped = memory.read_ledger(ledger) if ledger.exists() else ([], 0)
+        entries, skipped = memory.read_ledger(ledger)
     except memory.LedgerCorrupt as error:
         sys.exit(f"The memory deletion ledger is damaged ({error}). Install an intact copy "
                  "(sanding-ledger-install.sh) before running post-restore.")
@@ -146,12 +143,14 @@ def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> N
         if not schema_is_current(session):
             sys.exit("The restored database is not at the current schema. Run the migrate service "
                      "(alembic upgrade head) first, then run post-restore again.")
-        from_copy = memory.copy_marker(ledger).exists() or ledger_lost
-        reapplied = memory.apply_ledger(session, entries, quarantine_all=from_copy)
+        gaps = memory.unacknowledged_gaps(session, entries)
+        reapplied = memory.apply_ledger(session, entries, quarantine_all=bool(gaps))
+        for gap in gaps:  # this database now reflects the gap: later snapshots of it replay exactly
+            services.audit(session, actor="system", action=memory.GAP_ACKNOWLEDGED, gap_id=gap)
         services.audit(session, actor="system", action="ops.ledger_reapplied", ledger_entries=len(entries),
-                       ledger_from_copy=from_copy,
+                       unacknowledged_gaps=len(gaps),
                        ledger_lines_skipped=skipped,
-                       ledger_lost=ledger_lost and not entries, **reapplied)
+                       **reapplied)
         owners = list(session.scalars(select(Owner).with_for_update()))
         for owner in owners:
             # A random epoch matches no cookie issued before or after the snapshot.
@@ -166,9 +165,9 @@ def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> N
                            credentials_reset=not keep_credentials)
     print(f"Memory ledger: {len(entries)} entries ({skipped} torn lines skipped); purged {reapplied['purged']} deleted memories, "
           f"{reapplied['flagged_for_review']} sent back for the owner's review.")
-    if from_copy:
-        print("The ledger came from a copy, so changes after it may be missing: every memory now waits for the owner's "
-              f"review and none reaches the robot before that. Once the console works, remove {memory.copy_marker(ledger)}.")
+    if gaps:
+        print("This snapshot predates a ledger recovery, so changes in the lost interval are unknown: every memory now "
+              "waits for the owner's review and none reaches the robot before that.")
     print(f"Signed out every session and turned off robot access for {len(owners)} owner(s).")
     if keep_credentials:
         print("Passwords and authenticator secrets were kept as restored.")

@@ -177,13 +177,12 @@ def test_post_restore_requires_the_ledger_and_reapplies_it(session, ledger, monk
     assert not owner.robot_memory_access and owner.robot_memory_approved_at is None
 
 
-def test_post_restore_with_lost_ledger_is_explicit(session, ledger, monkeypatch):
+def test_post_restore_refuses_without_a_ledger(session, ledger, monkeypatch):
     make_owner(session)
     monkeypatch.setattr(cli, "schema_is_current", lambda s: True)
     monkeypatch.setenv("SANDING_LEDGER_PATH", str(ledger.parent / "nope.jsonl"))
-    cli.post_restore(keep_credentials=True, ledger_lost=True)
-    event = session.scalars(select(AuditEvent).where(AuditEvent.action == "ops.ledger_reapplied")).one()
-    assert event.detail["ledger_lost"] is True
+    with pytest.raises(SystemExit):
+        cli.post_restore(keep_credentials=True)
 
 
 def test_memory_console_flow(client, session):
@@ -436,22 +435,37 @@ def test_ledger_file_is_never_created_by_the_app(session, ledger):
     assert not ledger.exists()
 
 
-def test_restore_from_a_copy_sends_every_memory_back_for_review(session, ledger, monkeypatch):
+def test_a_ledger_gap_quarantines_every_snapshot_that_predates_it(session, ledger, monkeypatch):
+    from sqlalchemy import delete, update
     owner = make_owner(session, memory_access=True)
     for text in ("I like rain", "I drink black coffee"):
         memory.create_memory(session, owner, text)
     session.commit()
     owner_id = owner.id
-    memory.copy_marker(ledger).write_text("sanding-x.ledger.age\n")
     monkeypatch.setattr(cli, "schema_is_current", lambda s: True)
+    # The live ledger was lost and rebuilt from a copy: the installer appended a gap record.
+    ledger.write_text(json.dumps({"op": "gap", "id": str(uuid.uuid4()), "at": "2026-12-11T00:00:00+00:00"}) + "\n")
     session.expunge_all()
-    cli.post_restore(keep_credentials=True)
-    rows = session.scalars(select(Memory)).all()
-    assert len(rows) == 2 and all(m.status == "candidate" and m.review_reason == "restore" for m in rows)
+
+    def restore_and_count_quarantined():
+        session.expunge_all()
+        cli.post_restore(keep_credentials=True)
+        return sum(m.review_reason == "restore" for m in session.scalars(select(Memory)))
+
+    assert restore_and_count_quarantined() == 2  # the old dump predates the gap
     owner = session.get(Owner, owner_id)
     owner.robot_memory_access, owner.robot_memory_approved_at = True, owner.created_at
     session.commit()
     assert prefs()["preferences"] == []
+    # The owner reviews; a later restore of a snapshot taken after recovery replays exactly.
+    session.execute(update(Memory).values(status="active", review_reason=""))
+    session.commit()
+    assert restore_and_count_quarantined() == 0
+    # Restoring the old pre-gap dump again (no acknowledgment inside it) quarantines again.
+    session.execute(update(Memory).values(status="active", review_reason=""))
+    session.execute(delete(AuditEvent).where(AuditEvent.action == memory.GAP_ACKNOWLEDGED))
+    session.commit()
+    assert restore_and_count_quarantined() == 2
 
 
 def test_transcript_exfiltration_suggestions_are_refused(session):

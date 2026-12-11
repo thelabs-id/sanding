@@ -20,14 +20,18 @@ STATE=${STATE:-/var/lib/sanding/ledger-sync.sha256}  # plaintext hash of the las
 [ -f "$LEDGER" ] || { echo "no ledger at $LEDGER" >&2; exit 1; }
 umask 077
 mkdir -p "$BACKUP_DIR" "$(dirname "$STATE")"
-current=$(sha256sum "$LEDGER" | cut -d' ' -f1)
+name="sanding-$(date -u +%Y%m%dT%H%M%S%NZ).ledger.age"
+snap=$(mktemp "$BACKUP_DIR/.snap.XXXXXX")
+tmp=$(mktemp "$BACKUP_DIR/.ledger.XXXXXX")
+trap 'rm -f "$tmp" "$snap"' EXIT
+# A shared lock against the app's exclusive append lock: the snapshot ends on a record boundary
+# and holds only fsynced records. The plaintext holds ids and times only.
+flock -s "$LEDGER" cat "$LEDGER" > "$snap"
+current=$(sha256sum "$snap" | cut -d' ' -f1)
 if [ -n "$OFFSITE_REMOTE" ] && [ "$(cat "$STATE" 2>/dev/null)" = "$current" ]; then
   exit 0  # this exact ledger is already offsite
 fi
-name="sanding-$(date -u +%Y%m%dT%H%M%S%NZ).ledger.age"
-tmp=$(mktemp "$BACKUP_DIR/.ledger.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
-age --encrypt --recipients-file "$RECIPIENTS" < "$LEDGER" > "$tmp"
+age --encrypt --recipients-file "$RECIPIENTS" < "$snap" > "$tmp"
 (cd "$BACKUP_DIR" && sha256sum "$(basename "$tmp")" | sed "s/ .*/  $name/" > "$name.sha256")
 mv "$tmp" "$BACKUP_DIR/$name"
 trap - EXIT

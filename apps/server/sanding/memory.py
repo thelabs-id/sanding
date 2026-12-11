@@ -9,6 +9,12 @@ backups keep dated copies. Every edit gives the row a new random revision id and
 purged again, and any memory whose revision is not its latest recorded one (wording, privacy) goes
 back to the owner for review instead of being served. Revision ids are never reused, so restoring
 one backup over another cannot alias an edit. The ledger never contains memory text.
+
+Gaps: when the live ledger is lost and rebuilt from a copy (or from nothing), the installer appends
+a "gap" record. Changes between the copy and the loss are unknown, so a database snapshot that has
+not acknowledged every gap in the ledger gets all its memories sent back for review; post-restore
+then records the acknowledgment in that database. The gap stays in the ledger and in every later
+copy, so restoring an older dump again can never skip the review.
 """
 
 import fcntl
@@ -65,12 +71,6 @@ def ledger_path() -> Path:
     return Path(os.environ.get("SANDING_LEDGER_PATH", DEFAULT_LEDGER))
 
 
-def copy_marker(path: Path | None = None) -> Path:
-    """Written by sanding-ledger-install.sh: the ledger came from a copy, not this host's live file."""
-    path = path or ledger_path()
-    return path.with_name(path.name + ".from-copy")
-
-
 def ledger_writable() -> bool:
     path = ledger_path()
     return path.is_file() and os.access(path, os.W_OK)
@@ -109,7 +109,7 @@ class LedgerCorrupt(ValueError):
 
 
 def check_entry(entry) -> None:
-    if not isinstance(entry, dict) or entry.get("op") not in ("delete", "edit"):
+    if not isinstance(entry, dict) or entry.get("op") not in ("delete", "edit", "gap"):
         raise LedgerCorrupt("unknown operation")
     uuid.UUID(str(entry["id"]))
     if entry["op"] == "edit":
@@ -139,10 +139,26 @@ def read_ledger(path: Path | None = None) -> tuple[list[dict], int]:
     return entries, skipped
 
 
+GAP_ACKNOWLEDGED = "ops.ledger_gap_acknowledged"
+
+
+def unacknowledged_gaps(session: Session, entries: list[dict]) -> list[str]:
+    """Gap ids in the ledger that this database has not acknowledged, i.e. the snapshot predates
+    a ledger recovery and may hold memories deleted or changed during the lost interval."""
+    from .models import AuditEvent
+
+    gaps = [e["id"] for e in entries if e.get("op") == "gap"]
+    if not gaps:
+        return []
+    seen = {str((detail or {}).get("gap_id")) for detail in session.scalars(
+        select(AuditEvent.detail).where(AuditEvent.action == GAP_ACKNOWLEDGED))}
+    return [gap for gap in gaps if gap not in seen]
+
+
 def apply_ledger(session: Session, entries: list[dict], quarantine_all: bool = False) -> dict:
-    """Replay deletions and edits. With quarantine_all (the ledger came from an offsite copy, so
-    changes made after that copy may be missing), every remaining memory returns for review:
-    the robot sees none of them until the owner confirms each again."""
+    """Replay deletions and edits. With quarantine_all (the snapshot predates a ledger gap, so
+    changes in the lost interval are unknown), every remaining memory returns for review: the
+    robot sees none of them until the owner confirms each again."""
     deleted = {uuid.UUID(e["id"]) for e in entries if e.get("op") == "delete"}
     latest: dict[uuid.UUID, uuid.UUID] = {}
     for e in entries:  # file order is commit order for one memory: edits hold its row lock
