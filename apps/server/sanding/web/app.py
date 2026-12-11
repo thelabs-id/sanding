@@ -3,6 +3,7 @@
 Run: uvicorn sanding.web.app:app
 """
 
+import mimetypes
 import secrets
 import threading
 import time
@@ -25,6 +26,7 @@ from ..scheduling import in_quiet_hours, utcnow
 from ..timefmt import clock, dateline, day, input_value, label, local, part_of_day, phrase, when, zone
 
 HERE = Path(__file__).parent
+mimetypes.add_type("font/woff2", ".woff2")
 templates = Jinja2Templates(directory=HERE / "templates")
 templates.env.globals.update(label=label, input_value=input_value, clock=clock, day=day, when=when, zone=zone,
                              phrase=phrase)
