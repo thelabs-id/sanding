@@ -72,23 +72,6 @@ def _intended_date(scheduled_at: datetime, tz: ZoneInfo, anchor: time):
     return intended
 
 
-def skip_to(scheduled_at: datetime, recurrence: str, tz_name: str, anchor: time, not_before: datetime) -> datetime:
-    """An occurrence of the same series at most two weeks before not_before, found in one step.
-
-    Moving the intended local date by whole weeks keeps every recurrence (daily, weekdays,
-    weekly) on its pattern, and next_after then continues from it exactly as the scheduler would.
-    """
-    weeks = (not_before - scheduled_at).days // 7 - 1
-    if recurrence == "none" or weeks < 1:
-        return scheduled_at
-    tz = ZoneInfo(tz_name)
-    try:
-        day = _intended_date(scheduled_at, tz, anchor) + timedelta(weeks=weeks)
-        return datetime.combine(day, anchor, tzinfo=tz).astimezone(UTC)
-    except OverflowError:
-        return scheduled_at
-
-
 def expiry_for(scheduled_at: datetime, following: datetime | None) -> datetime:
     """An occurrence stays current for 12 hours, or until the next one if that is sooner."""
     limit = scheduled_at + ONE_OFF_EXPIRY

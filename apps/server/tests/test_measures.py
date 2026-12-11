@@ -2,6 +2,7 @@ import logging
 import math
 import uuid
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
@@ -188,6 +189,25 @@ def test_a_reminder_stuck_for_years_still_counts_every_miss_in_the_window(sessio
     assert sorted(due for due, _, _ in d.late) == expected[:10]
 
 
+def test_weekly_instants_follow_the_scheduler_across_a_skipped_calendar_day(session):
+    """Pacific/Apia skipped Friday 30 December 2011: the scheduler moves a weekly Friday reminder to Saturdays."""
+    owner = make_owner(session)
+    now = datetime(2026, 11, 20, 0, 0, 30, tzinfo=UTC)
+    healthy(session, minutes(now.replace(second=0) - timedelta(days=8), 8 * 24 * 60 + 1))
+    stuck = datetime(2011, 12, 23, 9, 0, tzinfo=ZoneInfo("Pacific/Apia")).astimezone(UTC)
+    reminder = add_reminder(session, owner, created_at=stuck - timedelta(days=1), next_due_at=stuck)
+    reminder.recurrence, reminder.timezone, reminder.first_due_at = "weekly", "Pacific/Apia", stuck
+    session.commit()
+    anchor, due, walk = scheduling.wall_time(reminder), stuck, []
+    while due < now:
+        walk.append(due)
+        due = scheduling.next_after(due, "weekly", "Pacific/Apia", anchor)
+    d = measures.dispatch(session, owner, now, days=7)
+    in_window = [w for w in walk if w >= now.replace(second=0) - timedelta(days=7)]
+    assert [due for due, _, _ in d.late] == in_window and len(in_window) == 1
+    assert in_window[0].astimezone(ZoneInfo("Pacific/Apia")).strftime("%A") == "Saturday"
+
+
 def test_an_incomplete_walk_never_passes(session, monkeypatch):
     owner = make_owner(session)
     base = NOW.replace(second=0) - timedelta(days=2)
@@ -197,7 +217,7 @@ def test_an_incomplete_walk_never_passes(session, monkeypatch):
         occur(session, reminder, base + i * 30 * MIN, 5)
     add_reminder(session, owner, created_at=base - timedelta(days=60), next_due_at=base - timedelta(days=40))
     session.commit()
-    monkeypatch.setattr(measures, "MAX_CATCH_UP", 3)
+    monkeypatch.setattr(measures, "WALK_LIMIT", 3)
     d = measures.dispatch(session, owner, NOW, days=30)
     assert d.incomplete and d.share == 1
     assert measures.dispatch_gate(d).state == "pending"

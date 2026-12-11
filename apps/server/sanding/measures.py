@@ -15,7 +15,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from .models import AuditEvent, Owner, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
-from .scheduling import MAX_CATCH_UP, anchor_of, next_after, skip_to
+from .scheduling import anchor_of, next_after
 
 VOICE_TARGET_P95 = 5.0          # NFR-01: seconds, end of utterance to first substantive audible reply
 DISPATCH_TARGET_SECONDS = 60    # NFR-02: recorded within 60 s ...
@@ -27,6 +27,10 @@ MIN_SAMPLES = 20                # below this a percentile or share is reported a
 UPTIME_KEEP_DAYS = 400
 DRILL = "ops.restore_drill"
 MINUTE = timedelta(minutes=1)
+# Steps allowed when walking a stuck reminder's missed instants with the scheduler's own rule, one
+# step at a time (shortcuts can diverge from the scheduler across timezone changes). 100,000 steps
+# is about 270 years of a daily reminder and takes well under a second.
+WALK_LIMIT = 100_000
 
 
 def percentile(values: list[float], share: float) -> float | None:
@@ -176,8 +180,7 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
         if rec is not None:
             continue
         anchor = anchor_of(anchor_time, first_due, tz_name)
-        due = skip_to(due, recurrence, tz_name, anchor, start)  # never walk years of backlog before the window
-        for _ in range(MAX_CATCH_UP):
+        for _ in range(WALK_LIMIT):
             if due is None or due >= cutoff:
                 break
             # An edit can move the cursor back onto an instant that is already recorded: count it once.
