@@ -12,7 +12,7 @@ import logging
 import sys
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 
 from . import memory, services
 from .config import settings
@@ -49,6 +49,17 @@ def clean_fields(arguments, declared: frozenset[str] = DECLARED_FIELDS) -> dict:
     return {"argument_count": len(names), "undeclared_count": sum(name not in declared for name in names)}
 
 
+def reminder_consent(owner) -> object:
+    """Evaluated inside each data query, so a revocation that commits mid-call takes effect at once."""
+    return exists().where(Owner.id == owner.id, Owner.robot_reminder_access.is_(True),
+                          Owner.robot_access_approved_at.is_not(None))
+
+
+def memory_consent(owner) -> object:
+    return exists().where(Owner.id == owner.id, Owner.robot_memory_access.is_(True),
+                          Owner.robot_memory_approved_at.is_not(None))
+
+
 def audit_call(username: str, outcome: str, reason: str, fields: dict, tool: str = "unknown") -> None:
     """Audit a call that was refused before reaching the owner's data (unknown tool, no owner)."""
     with session_scope() as session:
@@ -81,7 +92,7 @@ def preferences_for(username: str, fields: dict, topic=None) -> dict:
             return refusal
         owner, workspace = scope
         # Private memories never leave Sanding; candidates are never retrieved.
-        found = memory.recall(session, owner, topic, where=(Memory.robot_visible.is_(True),))
+        found = memory.recall(session, owner, topic, where=(Memory.robot_visible.is_(True), memory_consent(owner)))
         items = [{"preference": m.text, "since": label(m.confirmed_at or m.updated_at, owner.timezone)} for m in found]
         services.audit(session, actor="robot_tool", action=f"tool.{PREFERENCES}", owner_id=owner.id,
                        workspace_id=workspace.id, result_count=len(items), topic_given=bool(topic.strip()), **fields)
@@ -100,6 +111,14 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
             return {**refusal, "saved": False}
         owner, workspace = scope
         common = dict(actor="robot_tool", action=f"tool.{REMEMBER}", owner_id=owner.id, workspace_id=workspace.id)
+        # Lock the owner row and re-read consent: a revocation either commits first (and is seen
+        # here) or waits for this call to finish.
+        services.lock_owner(session, owner)
+        session.refresh(owner)
+        if not (owner.robot_memory_access and owner.robot_memory_approved_at):
+            services.audit(session, outcome="denied", reason="access_disabled", **common, **fields)
+            return {"available": False, "saved": False,
+                    "message": "Robot access to Sanding preferences is turned off. The owner can enable it in the Sanding console."}
         if not isinstance(preference, str):
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": "Pass the preference as one short sentence."}
@@ -115,8 +134,10 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
             return {"saved": False, "message": f"Not saved: {error}"}
         services.audit(session, outcome="ok", reason="created" if created else "already_known",
                        target_type="memory", target_id=saved.id, **common, **fields)
-        if not created and saved.status == "active":
+        if not created and saved.status == "active" and saved.robot_visible:
             return {"saved": True, "message": "Sanding already remembers that."}
+        # Same answer for new text and for text matching a private or unconfirmed memory:
+        # the robot learns nothing about what it cannot read.
         return {"saved": True, "message": "Saved. The owner needs to confirm it in the Sanding console before it is used."}
 
 
@@ -139,7 +160,7 @@ def reminders_for(username: str, fields: dict | list) -> dict:
         quiet = in_quiet_hours(now, tz, owner.quiet_start, owner.quiet_end)
         # Filters run in SQL before the limit, so private or held reminders never crowd out eligible ones.
         # Private reminders never leave Sanding; at night only quiet-hours opt-ins are named (BEHAVIOR.md).
-        visible = (Reminder.robot_visible.is_(True),)
+        visible = (Reminder.robot_visible.is_(True), reminder_consent(owner))
         speakable = (*visible, Reminder.speak_in_quiet_hours.is_(True)) if quiet else visible
         held_where = (*visible, Reminder.speak_in_quiet_hours.is_(False))
         week = timedelta(days=7)

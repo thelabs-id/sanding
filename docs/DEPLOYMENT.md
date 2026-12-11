@@ -26,12 +26,12 @@ Secrets stay out of Git and out of the images. They live in root-owned files tha
 Generate keys with `docker compose run --rm api python -m sanding.cli generate-keys`. `SANDING_DATA_KEY` is not stored in database backups. Keep a separate offline copy. Without it, MFA secrets cannot be decrypted after a restore, and every owner must run `reset-mfa`.
 
 ## Install or update
-First install only, create the memory deletion ledger (kept outside the database; see [MEMORY.md](MEMORY.md)). The API container runs as uid 10001:
+On a new install, **and before the first update that includes memory (migration 0004)**, create the memory deletion ledger. It lives outside the database (see [MEMORY.md](MEMORY.md)). The API container runs as uid 10001. These commands never overwrite an existing ledger:
 ```sh
 install -d -o 10001 -g 10001 -m 700 /var/lib/sanding/ledger
-install -o 10001 -g 10001 -m 600 /dev/null /var/lib/sanding/ledger/memory-ledger.jsonl
+[ -e /var/lib/sanding/ledger/memory-ledger.jsonl ] || install -o 10001 -g 10001 -m 600 /dev/null /var/lib/sanding/ledger/memory-ledger.jsonl
 ```
-`/readyz` reports `"ledger": "unwritable"` if this is missing; edits and deletions of memories are then refused.
+Compose refuses to start `api` and `migrate` if the directory is missing; it never creates it as root. `/readyz` reports `"ledger": "unwritable"` if the file can't be written, and edits and deletions of memories are then refused.
 
 ```sh
 # as root on the VPS, from a clean export of the repository at the release commit
@@ -42,7 +42,7 @@ docker compose up -d          # migrate runs first; api, worker and mcp wait for
 docker compose ps
 curl -s http://127.0.0.1:8000/readyz
 ```
-Install `infrastructure/deployment/Caddyfile` as `/etc/caddy/Caddyfile` and reload Caddy. Install the backup unit and timer from `infrastructure/deployment/` into `/etc/systemd/system/`, then enable the timer with `systemctl enable --now sanding-backup.timer`.
+Install `infrastructure/deployment/Caddyfile` as `/etc/caddy/Caddyfile` and reload Caddy. Install the backup unit and timer, and the ledger sync path and service, from `infrastructure/deployment/` into `/etc/systemd/system/`. Then enable them with `systemctl enable --now sanding-backup.timer sanding-ledger-sync.path`.
 
 ## Owner account
 ```sh
@@ -70,11 +70,17 @@ echo 'OFFSITE_REMOTE=<remote>:<bucket-or-folder>' > /etc/sanding/backup.env
 chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
 ```
 - `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk), keeps 30 days locally and offsite. Each run also writes an encrypted copy of the memory deletion ledger (`sanding-<stamp>.ledger.age`). It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
+- `sanding-ledger-sync.path` runs `sanding-ledger-sync.sh` whenever the ledger changes. The script writes an encrypted `sanding-ledger-latest.age` with a checksum, locally and offsite, so a deletion is offsite within seconds and doesn't wait for the nightly backup. Until an offsite remote is configured, it exits 3 and the unit shows failed.
 - `sanding-restore-drill.sh <private-key-file> [backup]` decrypts the newest backup into a throwaway container and prints row counts and the schema version. Run it after setup and after each schema change, then remove the key file from the VPS.
 - To restore for real:
-  1. On a new host, first restore the environment files, including `SANDING_DATA_KEY` from its own offline copy (it is not in the backup, and post-restore needs it). Stop `api`, `worker` and `mcp`, and restore into `postgres` with `pg_restore --clean`.
+  1. On a new host, first restore the environment files, including `SANDING_DATA_KEY` from its own offline copy (it is not in the backup, and post-restore needs it). Stop `api`, `worker` and `mcp`. Restore into an **empty** database and stop at the first error. An older dump restored over a newer schema leaves tables behind:
+     ```sh
+     docker compose stop api worker mcp
+     docker compose exec -T postgres dropdb -U sanding sanding && docker compose exec -T postgres createdb -U sanding sanding
+     age --decrypt -i <key> <backup>.dump.age | docker compose exec -T postgres pg_restore -U sanding -d sanding --no-owner --exit-on-error
+     ```
   2. Bring the restored schema up to date: `docker compose run --rm migrate` (runs `alembic upgrade head`).
-  3. Put the **newest** encrypted ledger copy (`sanding-<stamp>.ledger.age`, from the latest backup, not the one from the snapshot's night) in place, unless the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived: `age --decrypt -i <key> <copy> > /var/lib/sanding/ledger/memory-ledger.jsonl`, owned by 10001, mode 600.
+  3. If the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived, keep it. Otherwise install the **newest** copy, normally `sanding-ledger-latest.age` from the offsite store (not the copy from the snapshot's night): `infrastructure/backup/sanding-ledger-install.sh <key> sanding-ledger-latest.age`. The script checks the checksum and decrypts to a temporary file. It replaces the ledger only after a complete, readable decryption.
   4. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema or without the ledger (`--ledger-lost` overrides that only when every copy is gone). It purges memories deleted after the snapshot and sends memories edited after it back for review. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
   5. Unless you kept them, set new credentials: `docker compose run --rm -it migrate python -m sanding.cli set-password <username>` and `... reset-mfa <username>`.
   6. Start the services and verify identity, reminders and memory in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.

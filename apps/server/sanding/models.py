@@ -4,8 +4,9 @@ import uuid
 from datetime import datetime, time
 
 from sqlalchemy import (
-    Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text, Time, UniqueConstraint, func,
+    Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, Time, UniqueConstraint, func,
 )
+from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -155,6 +156,7 @@ class Memory(Base):
         CheckConstraint("kind in ('preference')", name="kind_known"),
         CheckConstraint("status in ('candidate', 'active')", name="status_known"),
         CheckConstraint("source_type in ('console', 'robot')", name="source_known"),
+        Index("uq_memories_owner_text", "owner_id", "workspace_id", func.lower(sa_text("text")), unique=True),
     )
 
     id: Mapped[uuid.UUID] = _id()
@@ -167,6 +169,8 @@ class Memory(Base):
     review_reason: Mapped[str] = mapped_column(String(16), default="", nullable=False)
     robot_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # Random id of the latest edit, recorded in the deletion ledger; never reused (MEMORY.md).
+    revision: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), default=uuid.uuid4, nullable=False)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()

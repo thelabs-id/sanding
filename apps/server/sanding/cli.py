@@ -137,13 +137,14 @@ def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> N
         sys.exit(f"No memory deletion ledger at {ledger}. Put the newest ledger copy there first (see "
                  "docs/DEPLOYMENT.md). Only if every copy is lost, rerun with --ledger-lost: memories deleted "
                  "after the snapshot will then come back and must be deleted again by hand.")
-    entries = memory.read_ledger(ledger) if ledger.exists() else []
+    entries, skipped = memory.read_ledger(ledger) if ledger.exists() else ([], 0)
     with session_scope() as session:
         if not schema_is_current(session):
             sys.exit("The restored database is not at the current schema. Run the migrate service "
                      "(alembic upgrade head) first, then run post-restore again.")
         reapplied = memory.apply_ledger(session, entries)
         services.audit(session, actor="system", action="ops.ledger_reapplied", ledger_entries=len(entries),
+                       ledger_lines_skipped=skipped,
                        ledger_lost=ledger_lost and not entries, **reapplied)
         owners = list(session.scalars(select(Owner).with_for_update()))
         for owner in owners:
@@ -157,7 +158,7 @@ def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> N
                 owner.totp_last_step = 0
             services.audit(session, actor="system", action="ops.post_restore", owner_id=owner.id,
                            credentials_reset=not keep_credentials)
-    print(f"Memory ledger: {len(entries)} entries; purged {reapplied['purged']} deleted memories, "
+    print(f"Memory ledger: {len(entries)} entries ({skipped} unreadable lines skipped); purged {reapplied['purged']} deleted memories, "
           f"{reapplied['flagged_for_review']} edited after the snapshot sent back for review.")
     print(f"Signed out every session and turned off robot access for {len(owners)} owner(s).")
     if keep_credentials:

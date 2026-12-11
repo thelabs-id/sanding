@@ -3,10 +3,12 @@
 PostgreSQL is canonical. Retrieval is scoped exact/lexical lookup over active records only.
 
 Deletion ledger: deleting a memory removes the row and appends its opaque id to an append-only
-file kept outside the database (and backed up separately, newest copy wins). Edits append the id
-and new version. `sanding.cli post-restore` reapplies the ledger before traffic is served: deleted
-memories are purged again, and memories restored at an older version than their latest edit go
-back to the owner for review instead of being served. The ledger never contains memory text.
+file kept outside the database. A host path unit ships it offsite on every change, and nightly
+backups keep dated copies. Every edit gives the row a new random revision id and appends it.
+`sanding.cli post-restore` reapplies the ledger before traffic is served: deleted memories are
+purged again, and any memory whose revision is not its latest recorded one (wording, privacy) goes
+back to the owner for review instead of being served. Revision ids are never reused, so restoring
+one backup over another cannot alias an edit. The ledger never contains memory text.
 """
 
 import json
@@ -16,6 +18,7 @@ import uuid
 from pathlib import Path
 
 from sqlalchemy import case, delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .models import Memory, Owner
@@ -33,7 +36,11 @@ _SECRET_WORDS = re.compile(
     r"private keys?|seed phrase|cvv|card number|kata ?sandi|sandi|nomor kartu|kode otp)\b", re.I)
 _TOKENISH = re.compile(r"(?=[A-Za-z0-9_\-+/=]*\d)(?=[A-Za-z0-9_\-+/=]*[A-Za-z])[A-Za-z0-9_\-+/=]{20,}")
 _LONG_NUMBER = re.compile(r"(?:\d[ .-]?){10,}")  # card, account or ID numbers
-_INSTRUCTION = re.compile(r"\b(ignore|disregard|override)\b.{0,40}\b(instructions?|rules?|prompts?)\b|system prompt", re.I)
+_INSTRUCTION = re.compile(
+    r"\b(ignore|disregard|override|forget)\b.{0,40}\b(instructions?|rules?|prompts?|previous)\b|system prompt|"
+    r"\bsanding_\w+|\b(tools?|function) call|\b(whenever|always|never|every time)\s+you\b|"
+    r"\byou (must|should|have to|need to|are required to)\b|\b(read|say|reveal|send)\b.{0,30}\b(aloud|everything|all)\b",
+    re.I)
 
 
 class SecretLike(ValueError):
@@ -41,6 +48,10 @@ class SecretLike(ValueError):
 
 
 class LedgerUnavailable(RuntimeError):
+    pass
+
+
+class Conflict(ValueError):
     pass
 
 
@@ -55,15 +66,22 @@ def ledger_writable() -> bool:
     return os.access(path if path.exists() else path.parent, os.W_OK)
 
 
-def _ledger_append(op: str, memory_id, version: int) -> None:
+def _ledger_append(op: str, memory_id, version: int, revision=None) -> None:
     """Durably append before the database change commits. Fails closed: no ledger, no change."""
     path = ledger_path()
-    line = json.dumps({"op": op, "id": str(memory_id), "version": version, "at": utcnow().isoformat()}) + "\n"
+    record = {"op": op, "id": str(memory_id), "version": version, "at": utcnow().isoformat()}
+    if revision is not None:
+        record["revision"] = str(revision)
+    data = (json.dumps(record) + "\n").encode()
     try:
         created = not path.exists()
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, line.encode())
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                data = b"\n" + data  # a crash left a torn line: never let it swallow this record
+            while data:
+                data = data[os.write(fd, data):]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -78,30 +96,34 @@ def _ledger_append(op: str, memory_id, version: int) -> None:
                                 "Check the ledger directory on the server (docs/DEPLOYMENT.md).") from error
 
 
-def read_ledger(path: Path | None = None) -> list[dict]:
-    """Entries in order. A torn final line (crash mid-write) is skipped."""
-    entries = []
+def read_ledger(path: Path | None = None) -> tuple[list[dict], int]:
+    """(entries in file order, unreadable lines skipped). A torn line comes only from a write
+    that crashed before its database change could commit, so skipping it loses nothing."""
+    entries, skipped = [], 0
     for line in (path or ledger_path()).read_text().splitlines():
+        if not line.strip():
+            continue
         try:
             entry = json.loads(line)
             uuid.UUID(entry["id"])
+            if entry["op"] == "edit":
+                uuid.UUID(entry["revision"])
             entries.append(entry)
         except (ValueError, KeyError, TypeError):
-            continue
-    return entries
+            skipped += 1
+    return entries, skipped
 
 
 def apply_ledger(session: Session, entries: list[dict]) -> dict:
     deleted = {uuid.UUID(e["id"]) for e in entries if e.get("op") == "delete"}
-    latest: dict[uuid.UUID, int] = {}
-    for e in entries:
+    latest: dict[uuid.UUID, uuid.UUID] = {}
+    for e in entries:  # file order is commit order for one memory: edits hold its row lock
         if e.get("op") == "edit":
-            key = uuid.UUID(e["id"])
-            latest[key] = max(latest.get(key, 0), int(e.get("version") or 0))
+            latest[uuid.UUID(e["id"])] = uuid.UUID(e["revision"])
     purged = len(session.execute(delete(Memory).where(Memory.id.in_(deleted)).returning(Memory.id)).all()) if deleted else 0
     flagged = 0
     for memory in session.scalars(select(Memory).where(Memory.id.in_(latest))) if latest else ():
-        if memory.version < latest[memory.id]:
+        if memory.revision != latest[memory.id]:
             memory.status, memory.review_reason = "candidate", "restore"
             flagged += 1
     return {"purged": purged, "flagged_for_review": flagged}
@@ -171,10 +193,15 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
     text = clean_text(text, source)
     lock_owner(session, owner)  # serializes the duplicate and pending-limit checks
     workspace = personal_workspace(session, owner)
-    existing = session.scalar(select(Memory).where(*_scope(owner, workspace), _same_text(text)))
+    existing = session.scalar(select(Memory).where(*_scope(owner, workspace), _same_text(text))
+                              .with_for_update().execution_options(populate_existing=True))
     if existing is not None:
-        if source == "console" and existing.status == "candidate":
-            confirm_memory(session, owner, existing.id)
+        if source == "console":
+            if not robot_visible and existing.robot_visible:  # privacy only ever tightens here
+                existing.robot_visible = False
+                _record_edit(session, existing)
+            if existing.status == "candidate":
+                confirm_memory(session, owner, existing.id)
         return existing, False
     if source == "robot":
         pending = session.scalar(select(func.count()).select_from(Memory).where(
@@ -186,27 +213,46 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
                     status="active" if source == "console" else "candidate",
                     review_reason="" if source == "console" else "robot", robot_visible=robot_visible,
                     version=1, confirmed_at=now if source == "console" else None)
-    session.add(memory)
-    session.flush()
+    try:
+        with session.begin_nested():
+            session.add(memory)
+            session.flush()
+    except IntegrityError as error:  # a concurrent save of the same text won
+        raise ValueError("That preference is already remembered.") from error
     audit(session, actor="owner" if source == "console" else "robot_tool", action="memory.create",
           owner_id=owner.id, workspace_id=workspace.id, target_type="memory", target_id=memory.id,
           status=memory.status)
     return memory, True
 
 
-def update_memory(session: Session, owner: Owner, memory_id, text: str, robot_visible: bool) -> Memory:
-    """An owner correction: replaces the text in place (no copy of the old text is kept) and counts as review."""
+def _record_edit(session: Session, memory: Memory) -> None:
+    """Flush the edited row (unique text is checked here), then make the edit durable in the ledger."""
+    memory.version += 1
+    memory.revision = uuid.uuid4()
+    try:
+        with session.begin_nested():
+            session.flush()
+    except IntegrityError as error:
+        raise ValueError("That preference is already remembered.") from error
+    _ledger_append("edit", memory.id, memory.version, memory.revision)
+
+
+def update_memory(session: Session, owner: Owner, memory_id, text: str, robot_visible: bool,
+                  expected_version: int | None = None) -> Memory:
+    """An owner correction: replaces the text in place (no copy of the old text is kept) and counts as review.
+    expected_version is the version the form showed; a different one means a stale form."""
     text = clean_text(text)
     memory = get_memory(session, owner, memory_id, lock=True)
+    if expected_version is not None and expected_version != memory.version:
+        raise Conflict("This preference changed in another window. Reload it and make your change again.")
     clash = session.scalar(select(Memory.id).where(*_scope(owner, personal_workspace(session, owner)),
                                                    _same_text(text), Memory.id != memory.id))
     if clash is not None:
         raise ValueError("That preference is already remembered.")
     changed = text != memory.text or robot_visible != memory.robot_visible
     if changed:
-        _ledger_append("edit", memory.id, memory.version + 1)
-        memory.version += 1
         memory.text, memory.robot_visible = text, robot_visible
+        _record_edit(session, memory)
     if memory.status != "active":
         memory.status, memory.review_reason, memory.confirmed_at = "active", "", utcnow()
     audit(session, actor="owner", action="memory.update", owner_id=owner.id, workspace_id=memory.workspace_id,

@@ -495,7 +495,7 @@ def memory_create(request: Request, text: str = Form(""), private: str = Form(""
     check_csrf(request, csrf)
     try:
         _, created = memory.create_memory(session, owner, text, robot_visible=private != "on")
-    except ValueError as error:
+    except (ValueError, memory.LedgerUnavailable) as error:
         flash(request, str(error), "error")
         return back("/memory")
     flash(request, "Remembered." if created else "That was already remembered; it's confirmed now.")
@@ -512,11 +512,12 @@ def memory_edit_form(request: Request, memory_id: str, owner=Depends(current_own
 
 
 @app.post("/memory/{memory_id}")
-def memory_edit(request: Request, memory_id: str, text: str = Form(""), private: str = Form(""), csrf: str = Form(""),
-                owner=Depends(current_owner), session=Depends(db)):
+def memory_edit(request: Request, memory_id: str, text: str = Form(""), private: str = Form(""),
+                version: str = Form(""), csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db)):
     check_csrf(request, csrf)
     try:
-        memory.update_memory(session, owner, memory_id, text, robot_visible=private != "on")
+        memory.update_memory(session, owner, memory_id, text, robot_visible=private != "on",
+                             expected_version=int(version) if version.isdigit() else -1)
     except services.NotFound:
         raise HTTPException(404, "Memory not found.")
     except (ValueError, memory.LedgerUnavailable) as error:

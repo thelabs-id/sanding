@@ -1,0 +1,8 @@
+[Unit]
+Description=Encrypted offsite copy of the Sanding memory deletion ledger
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sanding/app/infrastructure/backup/sanding-ledger-sync.sh

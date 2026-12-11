@@ -17,6 +17,7 @@
     <h2 id="composer-h">{% if editing %}Correct preference{% else %}New preference{% endif %}</h2>
     <form method="post" action="{% if editing %}/memory/{{ editing.id }}{% else %}/memory{% endif %}" class="form-stack">
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% if editing %}<input type="hidden" name="version" value="{{ editing.version }}">{% endif %}
       <label>Preference <span class="hint">One sentence about you, in your words. No passwords, codes or account numbers.</span>
         <textarea name="text" maxlength="280" rows="3" required placeholder="I take my coffee without sugar">{{ editing.text if editing else '' }}</textarea>
       </label>
