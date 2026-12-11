@@ -1,4 +1,4 @@
-# Continuous integration (ROADMAP: lint, unit/integration tests, secret and dependency checks).
+# Continuous integration (ROADMAP: lint, type, unit/integration tests, secret and dependency checks).
 # Third-party actions and images are pinned to a commit SHA or image digest.
 name: CI
 
@@ -77,6 +77,10 @@ jobs:
         run: |
           pip install --no-deps -r requirements.lock
           pip install --no-deps .
+      - name: Type check (mypy, against the locked dependencies)
+        run: |
+          pip install mypy==2.4.1 types-qrcode==8.2.0.20261205
+          mypy
       - name: Migrations upgrade, drift check, downgrade, upgrade
         run: |
           python -c "import psycopg; c = psycopg.connect('postgresql://sanding:ci-only@127.0.0.1:5432/sanding_test', autocommit=True); c.execute('CREATE DATABASE sanding_migrations')"

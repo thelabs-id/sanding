@@ -22,6 +22,7 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 from sqlalchemy import case, delete, func, select
@@ -166,6 +167,7 @@ def apply_ledger(session: Session, entries: list[dict], quarantine_all: bool = F
             latest[uuid.UUID(e["id"])] = uuid.UUID(e["revision"])
     purged = len(session.execute(delete(Memory).where(Memory.id.in_(deleted)).returning(Memory.id)).all()) if deleted else 0
     flagged = 0
+    rows: Iterable[Memory]
     if quarantine_all:
         rows = session.scalars(select(Memory))
     else:
@@ -179,7 +181,7 @@ def apply_ledger(session: Session, entries: list[dict], quarantine_all: bool = F
 
 # --- Validation ---------------------------------------------------------------------
 
-def clean_text(text, source: str = "console") -> str:
+def clean_text(text: object, source: str = "console") -> str:
     text = " ".join(str(text or "").split())
     if not 1 <= len(text) <= MAX_TEXT:
         raise ValueError(f"A preference must be 1-{MAX_TEXT} characters.")
@@ -220,11 +222,11 @@ def get_memory(session: Session, owner: Owner, memory_id, lock: bool = False) ->
 def list_memories(session: Session, owner: Owner, query: str = "") -> tuple[list[Memory], list[Memory]]:
     """(waiting for review, active), newest first; the optional query filters both lexically."""
     workspace = personal_workspace(session, owner)
-    rows = select(Memory).where(*_scope(owner, workspace))
+    statement = select(Memory).where(*_scope(owner, workspace))
     words = _words(query)
     if words:
-        rows = rows.where(_score(words) > 0)
-    rows = list(session.scalars(rows.order_by(Memory.updated_at.desc())))
+        statement = statement.where(_score(words) > 0)
+    rows = list(session.scalars(statement.order_by(Memory.updated_at.desc())))
     return [m for m in rows if m.status == "candidate"], [m for m in rows if m.status == "active"]
 
 

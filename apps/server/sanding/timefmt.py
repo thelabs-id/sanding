@@ -1,11 +1,16 @@
 """Human-readable times in the owner's timezone."""
 
 from datetime import datetime, timedelta
+from typing import overload
 from zoneinfo import ZoneInfo
 
 ABBREVIATIONS = {"Asia/Jakarta": "WIB", "Asia/Makassar": "WITA", "Asia/Jayapura": "WIT"}
 
 
+@overload
+def local(moment: datetime, tz_name: str) -> datetime: ...
+@overload
+def local(moment: None, tz_name: str) -> None: ...
 def local(moment: datetime | None, tz_name: str) -> datetime | None:
     return moment.astimezone(ZoneInfo(tz_name)) if moment else None
 

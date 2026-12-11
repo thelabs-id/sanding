@@ -35,7 +35,7 @@ PROBE_INTERVAL = 20  # seconds between API probes (NFR-03); at least two per min
 def probe_api(url: str) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=5) as response:  # noqa: S310 (fixed internal URL from config)
-            return response.status == 200
+            return bool(response.status == 200)
     except Exception:
         return False
 

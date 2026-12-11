@@ -1,5 +1,6 @@
 """Database engine and session factory."""
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import lru_cache
 
@@ -20,7 +21,7 @@ def session_factory():
 
 
 @contextmanager
-def session_scope() -> Session:
+def session_scope() -> Iterator[Session]:
     session = session_factory()()
     try:
         yield session

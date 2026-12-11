@@ -111,8 +111,10 @@ def record_due(session: Session, now: datetime | None = None, limit: int = 100) 
 def _record_reminder(session: Session, reminder: Reminder, now: datetime) -> int:
     recorded = 0
     owner = session.get(Owner, reminder.owner_id)
-    anchor = wall_time(reminder)
     scheduled = reminder.next_due_at
+    if owner is None or scheduled is None:  # selected as due, so neither happens; never guess
+        return 0
+    anchor = wall_time(reminder)
     for _ in range(MAX_CATCH_UP):
         following = next_after(scheduled, reminder.recurrence, reminder.timezone, anchor)
         expires = expiry_for(scheduled, following)

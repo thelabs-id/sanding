@@ -144,8 +144,9 @@ async def session(endpoint: str, command: list[str], stop: asyncio.Event) -> Non
         try:
             done, _ = await asyncio.wait([*pumps, stopper], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                if task is not stopper and not task.cancelled() and task.exception():
-                    raise task.exception()
+                error = None if task is stopper or task.cancelled() else task.exception()
+                if error is not None:
+                    raise error
         finally:
             for task in (*pumps, *helpers, stopper):
                 task.cancel()

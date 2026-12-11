@@ -115,13 +115,13 @@ def uptime(session: Session, now: datetime, days: int) -> Uptime:
         else:
             result.up += 1
         if scheduler_ok and api_ok:
-            if run:
+            if run_start is not None:
                 result.outages.append((run_start, run))
             run_start, run = None, 0
         else:
             run_start, run = (run_start or moment), run + 1
         moment += MINUTE
-    if run:
+    if run_start is not None:
         result.outages.append((run_start, run))
     result.outages.reverse()
     return result
@@ -157,7 +157,8 @@ def preserve_overdue(session: Session, reminder: Reminder, now: datetime) -> int
     deadline = now - timedelta(seconds=DISPATCH_TARGET_SECONDS)
     horizon = now - timedelta(days=UPTIME_KEEP_DAYS)
     anchor = anchor_of(reminder.anchor_time, reminder.first_due_at, reminder.timezone)
-    instants, due = [], reminder.next_due_at
+    instants: list[datetime] = []
+    due: datetime | None = reminder.next_due_at
     for _ in range(WALK_LIMIT):
         if due is None or due >= deadline:
             break
@@ -235,12 +236,12 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
             result.incomplete = True
 
     first = _first_sample(session)
-    rows = _samples(session, start, minute_of(now)) if first is not None else {}
+    samples = _samples(session, start, minute_of(now)) if first is not None else {}
 
     def scheduler_down(due: datetime) -> bool:
         moment, last = minute_of(due), minute_of(due + timedelta(seconds=DISPATCH_TARGET_SECONDS))
         while moment <= last:
-            if first is not None and moment >= first and not rows.get(moment, (False, None))[0]:
+            if first is not None and moment >= first and not samples.get(moment, (False, None))[0]:
                 return True
             moment += MINUTE
         return False
@@ -398,7 +399,7 @@ class Gate:
 
 def voice_gate(voices: list[Voice]) -> Gate:
     measured = [v for v in voices if v.trials >= MIN_SAMPLES]
-    if any(v.p95 > VOICE_TARGET_P95 for v in measured):
+    if any(v.p95 is not None and v.p95 > VOICE_TARGET_P95 for v in measured):
         state = "misses"
     elif len(measured) == len(voices):
         state = "meets"
@@ -410,7 +411,8 @@ def voice_gate(voices: list[Voice]) -> Gate:
 
 
 def dispatch_gate(d: Dispatch) -> Gate:
-    if d.counted >= MIN_SAMPLES and d.share < DISPATCH_TARGET_SHARE:
+    share = d.share  # None only when nothing was counted
+    if d.counted >= MIN_SAMPLES and share is not None and share < DISPATCH_TARGET_SHARE:
         state = "misses"
     elif d.counted >= MIN_SAMPLES and not d.incomplete:
         state = "meets"
@@ -434,7 +436,7 @@ def uptime_gate(session: Session, now: datetime) -> Gate:
     if month.down > allowed:
         state = "misses"
     elif month.expected >= MONTH_DAYS * 24 * 60:
-        state = "meets" if month.share >= UPTIME_TARGET else "misses"
+        state = "meets" if month.share is not None and month.share >= UPTIME_TARGET else "misses"
     else:
         state = "pending"
     return Gate("NFR-03", "Availability", f"≥ {UPTIME_TARGET:.0%} over {MONTH_DAYS} days", state,
