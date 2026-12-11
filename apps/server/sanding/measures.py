@@ -442,7 +442,7 @@ def uptime_gate(session: Session, now: datetime) -> Gate:
 
 
 def recovery_gate(last: AuditEvent | None) -> Gate:
-    target = f"RPO {RPO_HOURS} h, RTO {RTO_HOURS} h (proposed)"
+    target = f"RPO {RPO_HOURS}\u00a0h, RTO {RTO_HOURS}\u00a0h (proposed)"
     if last is None:
         return Gate("NFR-04", "Recovery", target, "pending", "No restore drill recorded yet")
     age = last.detail.get("backup_age_seconds")
