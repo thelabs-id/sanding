@@ -214,7 +214,8 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
     for kind, due, at, reminder_id, since, *_ in rows:
         if kind == "recorded":
             items.append((due, at, since, at))
-            seen.add((reminder_id, due))
+            if since <= due:  # a catch-up recording was never owed: it must not hide a kept miss of the same instant
+                seen.add((reminder_id, due))
     for kind, due, at, reminder_id, since, *_ in rows:
         if kind == "missed" and (reminder_id is None or (reminder_id, due) not in seen):
             items.append((due, None, since, at))  # late until it was abandoned

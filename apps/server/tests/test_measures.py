@@ -524,3 +524,18 @@ def test_a_backdated_schedule_edit_owes_nothing_before_the_edit(session):
     session.commit()
     d = measures.dispatch(session, owner, datetime.now(UTC), days=7)
     assert (d.excluded_backdated, d.unrecorded, d.counted, d.on_time) == (7, 7, 7, 0)
+
+
+def test_a_catch_up_recording_never_hides_a_kept_miss_of_the_same_instant(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    healthy(session, minutes(now.replace(second=0, microsecond=0) - timedelta(hours=3), 3 * 60 + 2))
+    missed = now - timedelta(hours=1)
+    reminder = stuck_daily(session, owner, missed)                  # never recorded while the scheduler was up
+    services.update_reminder(session, owner, reminder.id, title="Stretch", notes="", recurrence="weekly",
+                             due_at=missed, speak_in_quiet_hours=False)   # the new schedule reuses the missed instant
+    session.commit()
+    assert scheduling.record_due(session, datetime.now(UTC)) >= 1   # recorded as catch-up under the new schedule
+    session.commit()
+    d = measures.dispatch(session, owner, datetime.now(UTC), days=7)
+    assert (d.counted, d.unrecorded, d.on_time, d.excluded_backdated) == (1, 1, 0, 1)
