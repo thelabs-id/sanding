@@ -63,11 +63,11 @@ chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
 - `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk), keeps 30 days locally and offsite. It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
 - `sanding-restore-drill.sh <private-key-file> [backup]` decrypts the newest backup into a throwaway container and prints row counts and the schema version. Run it after setup and after each schema change, then remove the key file from the VPS.
 - To restore for real:
-  1. Stop `api`, `worker` and `mcp`, and restore into `postgres` with `pg_restore --clean`.
+  1. On a new host, first restore the environment files, including `SANDING_DATA_KEY` from its own offline copy (it is not in the backup, and post-restore needs it). Stop `api`, `worker` and `mcp`, and restore into `postgres` with `pg_restore --clean`.
   2. Bring the restored schema up to date: `docker compose run --rm migrate` (runs `alembic upgrade head`).
   3. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
   4. Unless you kept them, set new credentials: `docker compose run --rm -it migrate python -m sanding.cli set-password <username>` and `... reset-mfa <username>`.
-  5. Start the services and verify identity and reminders in the console. `SANDING_DATA_KEY` is not in the backup; restore it from its own offline copy. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
+  5. Start the services and verify identity and reminders in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
 
 ## Tests
 The tests erase every table before each test. They refuse to run unless `SANDING_TEST_DATABASE_URL` points to a database whose name ends in `_test`; they never use `DATABASE_URL`:

@@ -62,6 +62,17 @@ def part_of_day(now: datetime, tz_name: str) -> str:
     return "morning" if 4 <= hour < 12 else "afternoon" if hour < 17 else "evening" if hour < 22 else "night"
 
 
+def edit_value(reminder, tz_name: str) -> str:
+    """datetime-local value for editing a reminder: the date of its next occurrence at the wall time
+    the owner chose (its anchor), not the normalized instant, which differs inside a DST gap."""
+    from .scheduling import wall_time
+
+    moment = reminder.next_due_at or reminder.first_due_at
+    if reminder.timezone != tz_name:
+        return input_value(moment, tz_name)
+    return f"{local(moment, tz_name):%Y-%m-%d}T{wall_time(reminder):%H:%M}"
+
+
 def input_value(moment: datetime | None, tz_name: str) -> str:
     """Value for an HTML datetime-local input."""
     return local(moment, tz_name).strftime("%Y-%m-%dT%H:%M") if moment else ""

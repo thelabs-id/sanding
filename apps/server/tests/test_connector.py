@@ -80,3 +80,11 @@ def test_redaction_covers_percent_encoded_values():
         redactor.filter(record)
         text = record.getMessage()
         assert "ab%2B" not in text and "ab+cd" not in text and "x1y2" not in text
+
+
+def test_redaction_covers_very_short_values_without_mangling_words():
+    import logging as _l
+    redactor = mcp_connector.Redactor("wss://api.example/mcp/?k=Q7z&token=abcdefgh1234")
+    record = _l.LogRecord("t", _l.INFO, __file__, 1, "%s", ("value Q7z; QQ7zz stays", ), None)
+    redactor.filter(record)
+    assert record.getMessage() == "value <redacted>; QQ7zz stays"

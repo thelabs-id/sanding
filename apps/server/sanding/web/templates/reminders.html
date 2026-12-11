@@ -17,7 +17,7 @@
     <form method="post" action="{% if editing %}/reminders/{{ editing.id }}{% else %}/reminders{% endif %}" class="form-stack">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>What <input name="title" maxlength="200" required placeholder="Call the bank" value="{{ editing.title if editing else '' }}"></label>
-      <label>When <input type="datetime-local" name="due_local" required value="{{ input_value(editing.next_due_at or editing.first_due_at, tz) if editing else '' }}"></label>
+      <label>When <input type="datetime-local" name="due_local" required value="{{ edit_value(editing, tz) if editing else '' }}"></label>
       <label>Repeats
         <select name="recurrence">
           {% for value, text in RECURRENCE_TEXT.items() %}

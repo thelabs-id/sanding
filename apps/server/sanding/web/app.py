@@ -23,13 +23,13 @@ from ..config import settings
 from ..db import session_factory
 from ..models import Heartbeat, Owner
 from ..scheduling import in_quiet_hours, utcnow
-from ..timefmt import clock, dateline, day, input_value, label, local, part_of_day, phrase, when, zone
+from ..timefmt import clock, dateline, day, edit_value, input_value, label, local, part_of_day, phrase, when, zone
 
 HERE = Path(__file__).parent
 mimetypes.add_type("font/woff2", ".woff2")
 templates = Jinja2Templates(directory=HERE / "templates")
 templates.env.globals.update(label=label, input_value=input_value, clock=clock, day=day, when=when, zone=zone,
-                             phrase=phrase)
+                             phrase=phrase, edit_value=edit_value)
 NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/identity", "Companion"), ("/settings", "Settings"),
        ("/audit", "Audit"))
 RECURRENCE_TEXT = {"none": "Once", "daily": "Every day", "weekdays": "Weekdays", "weekly": "Every week"}

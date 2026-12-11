@@ -237,3 +237,19 @@ def test_changing_only_the_wall_time_inside_a_dst_gap_is_saved(session):
     assert reminder.anchor_time == t(3, 30)
     following = scheduling.next_after(due_330, "daily", "America/New_York", scheduling.wall_time(reminder))
     assert following.astimezone(ZoneInfo("America/New_York")).strftime("%H:%M") == "03:30"
+
+
+def test_edit_form_round_trip_inside_a_dst_gap_changes_nothing(session):
+    from sanding.timefmt import edit_value
+    owner = make_owner(session, tz="America/New_York")
+    due_at, wall = services.parse_local_with_wall("2027-03-14T02:30", "America/New_York")
+    reminder = services.create_reminder(session, owner, title="Run", notes="", recurrence="daily", due_at=due_at,
+                                        wall=wall, now=due_at - timedelta(days=1))
+    session.commit()
+    shown = edit_value(reminder, "America/New_York")
+    assert shown == "2027-03-14T02:30"
+    again, again_wall = services.parse_local_with_wall(shown, "America/New_York")
+    services.update_reminder(session, owner, reminder.id, title="Run fast", notes="", recurrence="daily",
+                             due_at=again, wall=again_wall, speak_in_quiet_hours=False)
+    session.commit()
+    assert reminder.anchor_time == wall and reminder.title == "Run fast"

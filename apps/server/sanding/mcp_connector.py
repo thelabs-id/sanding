@@ -13,6 +13,7 @@ import contextlib
 import logging
 import os
 import random
+import re
 import signal
 import sys
 import threading
@@ -50,13 +51,18 @@ class Redactor(logging.Filter):
             # each value both as sent (percent-encoded) and decoded
             raw = [pair.partition("=")[2] for pair in parts.query.split("&")]
             decoded = [value for _, value in parse_qsl(parts.query, keep_blank_values=True)]
-            candidates += [value for value in (*raw, *decoded) if len(value) >= 4]
+            candidates += [value for value in (*raw, *decoded) if value]
         # longest first, so a full URL is replaced before its pieces
-        self.secrets = sorted({c for c in candidates if c}, key=len, reverse=True)
+        values = sorted(set(candidates), key=len, reverse=True)
+        self.secrets = [v for v in values if len(v) >= 8]
+        # Short values are redacted wherever they stand alone, without mangling longer words.
+        self.short = [re.compile(rf"(?<![A-Za-z0-9]){re.escape(v)}(?![A-Za-z0-9])") for v in values if len(v) < 8]
 
     def redact(self, message: str) -> str:
         for value in self.secrets:
             message = message.replace(value, "<redacted>")
+        for pattern in self.short:
+            message = pattern.sub("<redacted>", message)
         return message
 
     def filter(self, record):
