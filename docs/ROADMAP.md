@@ -36,7 +36,7 @@ Keep one monorepo; issue per requirement or technical decision; link tests and a
 ## Decision register
 | Decision | Owner / evidence | When |
 |---|---|---|
-| Pilot voice and tool route | Actual factory tool invocation, comparable latency, data boundaries, identity and reminder delivery | R0/R1 |
+| Pilot voice and tool route | Decided 2026-12-11: factory XiaoZhi + MCP ([ADR 0001](adr/0001-pilot-voice-route.md)) | R0/R1 |
 | Firmware and codec for the direct route | Hardware spike | When needed for comparison |
 | Wake word feasibility | Actual device test | R0 |
 | Speech providers and model routing | Latency, quality, cost and privacy tests | R0/R1 |

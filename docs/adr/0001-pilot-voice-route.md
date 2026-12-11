@@ -1,0 +1,25 @@
+# ADR 0001 — Pilot voice route: factory XiaoZhi voice with Sanding MCP tools
+
+**Status:** Accepted | **Date:** 2026-12-11 | **Owner:** Sanding owner
+
+## Context
+R0 compared two voice routes on the K151 with firmware v1.6.2.
+
+- **Direct VPS voice.** The robot streams audio to Sanding's bridge, and Sanding runs STT, LLM and TTS through OpenRouter. It worked end to end over `wss://sanding.thelabs.id`. Server-side, the time from detected end of speech to first reply audio was 5.6 to 14.3 s. Batch TTS caused most of the delay, so the 5 s target would require streaming TTS or another provider.
+- **Factory voice with MCP.** The robot keeps its factory XiaoZhi pairing. A connector on the VPS publishes Sanding tools to the vendor agent. Five logged tool invocations returned the current VPS value, which the robot spoke in English. The owner reports that factory replies are much faster.
+
+See [FACTORY-VOICE-MCP.md](../FACTORY-VOICE-MCP.md) and [R0-HARDWARE-FEASIBILITY.md](../R0-HARDWARE-FEASIBILITY.md).
+
+## Decision
+Use factory XiaoZhi voice for the R1 pilot. Sanding capabilities reach the robot as MCP tools through an outbound VPS connector. Sanding's VPS remains the source of truth for identity settings, memory, reminders, policy and audit. The direct VPS bench stays available for comparison and as a fallback route.
+
+## Alternatives
+- **Direct VPS voice with streaming TTS.** Sanding would own identity and voice and could speak unprompted. This requires more build work and is currently too slow.
+- **Community firmware MOD.** Unevaluated on this unit.
+
+## Consequences
+- The vendor controls conversation, persona, voice, transcripts and the interaction state. These are outside Sanding's deletion and provider-switch guarantees (ID-01, AI-01, MEM-02 for conversation content). Vendor terms, processing location and retention need review before personal or company data flows through tools (SECURITY.md).
+- Sanding cannot currently make the robot speak first. Reminders are scheduled on the VPS and recorded in the console. The robot can retrieve them through a tool when asked. Spoken unprompted delivery (PRO-01) remains open. A console-only delivery limitation requires explicit owner approval.
+- Local stop, mute, reconnect, wake word and Indonesian replies must be verified on the factory route (DEV-02–05, ID-02). One Indonesian request returned an English reply.
+- Tool descriptions are part of the contract. They must state when values change, or the vendor agent may reuse stale answers.
+- The `MCP_ENDPOINT` URL is a credential. Keep it only in the VPS service environment, and document its rotation and revocation behavior.

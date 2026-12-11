@@ -1,6 +1,6 @@
 # R0 StackChan feasibility
 
-**Next R0 step.** Keep the restored factory setup and run the [factory voice MCP experiment](FACTORY-VOICE-MCP.md). The owner reports faster factory replies and confirmed the MCP access point is visible and Offline. Comparable latency measurements and a real tool call are pending. The direct VPS voice bench remains available for comparison.
+**R0 outcome.** The factory voice MCP experiment passed for English tool calls, and the owner selected the factory XiaoZhi + MCP route for the R1 pilot ([ADR 0001](adr/0001-pilot-voice-route.md)). Local stop, mute, reconnect and Indonesian replies on that route remain open checks. The direct VPS voice bench remains available for comparison.
 
 ## Bench log
 
@@ -34,6 +34,8 @@
 | Restore original settings (2026-12-11) | Passed | Verified firmware v1.6.2 from the OTA image header and preserved a verified backup of the pre-restore settings. Restored the original pre-Sanding NVS at `0x9000`, verified its digest and rebooted. Wrote no firmware image. The English timing batch ended with zero saved trials, so no device p50 or p95 was calculated. |
 | Factory voice after restore | Faster, owner-observed | The owner reports that the original setup answers much faster. This is a qualitative comparison. Timing on the same device with the same prompts remains open. |
 | StackChan World MCP access point | Visible and Offline, owner-observed | A `wss://` access point is visible on the paired account. Next, run the [VPS connector experiment](FACTORY-VOICE-MCP.md). The test still needs evidence of discovery, tool invocation and an audible result. |
+| Direct VPS turns, server-side timing (2026-12-11) | Six completed turns, over target | The VPS bridge measured 5.6 to 14.3 s from detected end of speech to the first reply audio. Endpointing adds 0.72 s. For two turns with stage timing, STT took 1.24 and 2.51 s, the LLM 0.76 and 0.70 s, and Gemini 2.5 Flash TTS 3.63 s for 3.8 s of audio and 7.38 s for 6.2 s of audio. Opus encoding took 0.03 s. The bridge waits for complete TTS audio before sending any. These are server-side figures, not device-measured first audible speech. |
+| Factory voice MCP on the VPS (2026-12-11) | Passed in English | The VPS connector came online and XiaoZhi discovered `sanding_next_reminder`. Five logged invocations returned the current synthetic label, which the robot spoke. See [results](FACTORY-VOICE-MCP.md#results-2026-12-11). |
 
 ## Local HTTPS voice bench
 
