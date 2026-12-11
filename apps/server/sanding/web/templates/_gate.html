@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="gate">
+  <aside class="gate-side" aria-hidden="true">
+    <span class="wordmark"><span class="led"></span>Sanding</span>
+    <p class="quote">Your companion keeps the day. <em>You</em> keep the keys.</p>
+    <p class="dateline">Private console · one owner</p>
+  </aside>
+  <main class="gate-main" id="main">
+    {% block gate %}{% endblock %}
+  </main>
+</div>
+{% endblock %}

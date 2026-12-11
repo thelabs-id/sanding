@@ -18,6 +18,7 @@ dependencies = [
   "cryptography>=44",
   "mcp>=1.20,<2",
   "websockets>=15",
+  "qrcode>=8,<9",
 ]
 
 [project.optional-dependencies]

@@ -16,6 +16,7 @@ import os
 import secrets
 import sys
 
+import qrcode
 from cryptography.fernet import Fernet
 from sqlalchemy import select
 
@@ -34,13 +35,21 @@ def read_password() -> str:
 
 
 def show_totp(secret: str, username: str) -> None:
-    print("\nAdd this account to your authenticator app (shown once):")
-    print(f"  Secret key: {secret}")
-    print(f"  URI:        {security.provisioning_uri(secret, username)}\n")
+    uri = security.provisioning_uri(secret, username)
+    print("\nSet up your authenticator app (shown once):")
+    print("  Scan this QR code with Google Authenticator, Microsoft Authenticator, 1Password or similar.\n")
+    qr = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(uri)
+    qr.print_ascii(invert=True)
+    print("\n  Or add it by hand: choose 'Enter a setup key', account name 'Sanding',")
+    print("  type 'Time based', and this key:\n")
+    print(f"      {secret}\n")
+    print("  Then sign in with your password and the 6-digit code the app shows.\n")
 
 
-def find(session, username: str) -> Owner:
-    owner = session.scalar(select(Owner).where(Owner.username == username))
+def find(session, username: str, lock: bool = False) -> Owner:
+    query = select(Owner).where(Owner.username == username)
+    owner = session.scalar(query.with_for_update() if lock else query)
     if owner is None:
         sys.exit(f"No owner named {username!r}.")
     return owner
@@ -72,14 +81,16 @@ def main() -> None:
             show_totp(secret, args.username)
             print(f"Owner {args.username!r} created with a personal workspace.")
             return
-        owner = find(session, args.username)
+        owner = find(session, args.username, lock=True)
         if args.command == "reset-mfa":
             secret = security.new_totp_secret()
             owner.totp_secret_enc, owner.totp_last_step = security.encrypt_secret(secret), 0
+            security.revoke_sessions(owner)
             services.audit(session, actor="system", action="auth.mfa_reset", owner_id=owner.id)
             show_totp(secret, owner.username)
         elif args.command == "set-password":
             owner.password_hash = security.hash_password(read_password())
+            security.revoke_sessions(owner)
             services.audit(session, actor="system", action="auth.password_set", owner_id=owner.id)
             print("Password updated.")
         elif args.command == "unlock":

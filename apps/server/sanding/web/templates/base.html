@@ -2,30 +2,35 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="color-scheme" content="light dark">
   <title>{% block title %}Sanding{% endblock %} · Sanding</title>
+  <link rel="preload" href="/static/fonts/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <header class="top">
-    <a class="brand" href="/">Sanding</a>
-    {% if owner %}
-    <nav>
-      <a href="/">Today</a>
-      <a href="/reminders">Reminders</a>
-      <a href="/identity">Identity</a>
-      <a href="/settings">Settings</a>
-      <a href="/audit">Audit</a>
-      <form method="post" action="/logout" class="inline">
+{% block body %}
+  <header class="masthead">
+    <div class="shell">
+      <a class="wordmark" href="/" aria-label="Sanding, today"><span class="led" aria-hidden="true"></span>Sanding</a>
+      <nav class="nav" aria-label="Console">
+        {% for href, text in NAV %}
+        <a href="{{ href }}" {% if path == href or (href != '/' and path.startswith(href)) %}aria-current="page"{% endif %}>{{ text }}</a>
+        {% endfor %}
+      </nav>
+      <form method="post" action="/logout" class="signout inline">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button class="link">Sign out</button>
+        <button class="text" title="Signs out every session">Sign out</button>
       </form>
-    </nav>
-    {% endif %}
+    </div>
   </header>
-  <main>
-    {% if flash %}<p class="flash {{ flash.kind }}">{{ flash.message }}</p>{% endif %}
+  <main class="shell" id="main">
+    {% if flash %}<p class="flash {{ flash.kind }}" role="status">{{ flash.message }}</p>{% endif %}
     {% block content %}{% endblock %}
   </main>
+{% endblock %}
 </body>
 </html>

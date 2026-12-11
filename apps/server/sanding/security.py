@@ -61,7 +61,7 @@ def provisioning_uri(secret: str, username: str) -> str:
 def verify_totp(owner, code: str, now: float | None = None) -> bool:
     """Accept the current or adjacent 30 s step once; reject reuse of an accepted step."""
     code = (code or "").strip().replace(" ", "")
-    if not (code.isdigit() and len(code) == 6):
+    if not (code.isascii() and code.isdigit() and len(code) == 6):
         return False
     totp = pyotp.TOTP(decrypt_secret(owner.totp_secret_enc))
     now = _time.time() if now is None else now
@@ -87,3 +87,8 @@ def record_failure(owner) -> None:
 def record_success(owner) -> None:
     owner.failed_logins = 0
     owner.locked_until = None
+
+
+def revoke_sessions(owner) -> None:
+    """Invalidate every issued console session and pending MFA step for this owner."""
+    owner.session_epoch += 1

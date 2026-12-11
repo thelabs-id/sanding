@@ -18,7 +18,7 @@ In the [factory voice experiment](FACTORY-VOICE-MCP.md), the factory service han
 | Duplicate external side effect | Idempotency, durable execution record, reconciliation | Retry and crash tests |
 | Audio/camera exposure | Local activation/mute, camera disabled, no raw audio retention | Actual-device privacy test |
 | Provider data exposure | Scope-specific provider allowlist, minimal payload, redaction | Disallowed fallback rejected |
-| Factory MCP access point exposed or misused | Store the URL as a secret in the VPS service environment, allowlist one read-only tool, and scope the connector to synthetic data | Verify URL redaction, an unrelated voice prompt causes no call, disabled connector stops access, and credential rotation or revocation behavior is documented |
+| Factory MCP access point exposed or misused | Store the URL as a secret in the VPS service environment, allowlist one read-only tool, and scope the connector to synthetic data in R0. In R1 it returns real reminder titles and times only after the owner turns on robot access and confirms the vendor-terms review in the console (recorded and audited); notes are never returned, reminders marked private never leave Sanding, and during quiet hours only reminders opted into quiet hours are named | Verify URL redaction, an unrelated voice prompt causes no call, disabled connector stops access, and credential rotation or revocation behavior is documented |
 | Runaway cost | Per-owner and capability budgets, concurrency/time limits | Exhausted budget prevents nonessential calls |
 | Physical motion hazard | Local bounds and stop override | Hardware test |
 | Data loss | Encrypted offsite backup and restore drills | RPO/RTO measurement |

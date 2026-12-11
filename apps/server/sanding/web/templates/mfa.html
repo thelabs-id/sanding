@@ -1,14 +1,26 @@
-{% extends "base.html" %}
-{% block title %}Verification{% endblock %}
-{% block content %}
-<section class="card narrow">
-  <h1>Verification code</h1>
-  <p class="muted">Enter the 6-digit code from your authenticator app.</p>
-  {% if error %}<p class="flash error">{{ error }}</p>{% endif %}
-  <form method="post" action="/login/mfa">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" required autofocus></label>
-    <button>Sign in</button>
-  </form>
-</section>
+{% extends "_gate.html" %}
+{% block title %}Authenticator code{% endblock %}
+{% block gate %}
+<form method="post" action="/login/mfa" class="gate-form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="steps" aria-label="Step 2 of 2"><span class="on"></span><span class="on"></span></div>
+  <div>
+    <h1>Authenticator code</h1>
+    <p class="muted">Step 2 of 2 · open your authenticator app and enter the 6-digit code shown for <strong>Sanding</strong>.</p>
+  </div>
+  {% if error %}<p class="flash error" role="alert">{{ error }}</p>{% endif %}
+  <label><span class="sr-only">Six-digit code</span>
+    <input class="code-input" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" placeholder="000000" required autofocus>
+  </label>
+  <button>Sign in</button>
+  <details class="gate-help">
+    <summary>Sanding isn't in my authenticator app</summary>
+    <ol>
+      <li>On the server, run <code>docker compose run --rm -it api python -m sanding.cli reset-mfa &lt;username&gt;</code> from <code>/opt/sanding/app</code>.</li>
+      <li>Scan the QR code it prints with Google Authenticator, Microsoft Authenticator or 1Password, or choose <em>Enter a setup key</em> and type the key.</li>
+      <li>Come back here and enter the 6-digit code. It changes every 30 seconds.</li>
+    </ol>
+  </details>
+  <a class="meta" href="/login">Start over</a>
+</form>
 {% endblock %}

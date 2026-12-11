@@ -27,6 +27,8 @@ from .scheduling import utcnow
 log = logging.getLogger("sanding.mcp_connector")
 MAX_LINE = 1024 * 1024
 MAX_BACKOFF = 300
+HEARTBEAT_SECONDS = 60
+child_log = logging.getLogger("sanding.mcp_tools.stderr")
 
 
 class Redactor(logging.Filter):
@@ -36,8 +38,16 @@ class Redactor(logging.Filter):
 
     def filter(self, record):
         message = record.getMessage()
-        if self.secret and self.secret in message:
-            record.msg, record.args = message.replace(self.secret, "<MCP_ENDPOINT>"), ()
+        if record.exc_info:  # tracebacks can quote the URL too; keep only the exception type
+            message += f" ({record.exc_info[0].__name__})"
+            record.exc_info = record.exc_text = None
+        if self.secret:
+            message = message.replace(self.secret, "<MCP_ENDPOINT>")
+            # also the query string alone (the token), in case only part of the URL is quoted
+            query = urlsplit(self.secret).query
+            if query:
+                message = message.replace(query, "<MCP_TOKEN>")
+        record.msg, record.args = message, ()
         return True
 
 
@@ -67,28 +77,36 @@ async def pump_child_to_ws(child, ws):
 
 
 async def pump_stderr(child):
+    # Through logging, so the redaction filter applies to everything the tool server prints.
     while line := await child.stderr.readline():
-        sys.stderr.write(line.decode("utf-8", "replace"))
-        sys.stderr.flush()
+        child_log.info("%s", line.decode("utf-8", "replace").rstrip()[:2000])
 
 
-async def session(endpoint: str, command: list[str]) -> None:
+async def keep_reporting(since: str):
+    while True:
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        await asyncio.to_thread(report, True, since=since)
+
+
+async def session(endpoint: str, command: list[str], stop: asyncio.Event) -> None:
     async with websockets.connect(endpoint, ping_interval=20, ping_timeout=20, max_size=MAX_LINE,
                                   open_timeout=15) as ws:
         log.info("connected to access point %s", urlsplit(endpoint).hostname)
         child = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
                                                      stdout=asyncio.subprocess.PIPE,
                                                      stderr=asyncio.subprocess.PIPE, limit=MAX_LINE)
-        report(True, since=utcnow().isoformat(timespec="seconds"))
-        tasks = [asyncio.create_task(pump_ws_to_child(ws, child)), asyncio.create_task(pump_child_to_ws(child, ws)),
-                 asyncio.create_task(pump_stderr(child))]
+        since = utcnow().isoformat(timespec="seconds")
+        await asyncio.to_thread(report, True, since=since)
+        pumps = [asyncio.create_task(pump_ws_to_child(ws, child)), asyncio.create_task(pump_child_to_ws(child, ws))]
+        helpers = [asyncio.create_task(pump_stderr(child)), asyncio.create_task(keep_reporting(since))]
+        stopper = asyncio.create_task(stop.wait())
         try:
-            done, _ = await asyncio.wait(tasks[:2], return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait([*pumps, stopper], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                if task.exception():
+                if task is not stopper and not task.cancelled() and task.exception():
                     raise task.exception()
         finally:
-            for task in tasks:
+            for task in (*pumps, *helpers, stopper):
                 task.cancel()
             if child.returncode is None:
                 child.terminate()
@@ -102,17 +120,22 @@ async def run(endpoint: str, command: list[str], stop: asyncio.Event) -> None:
     backoff = 1
     while not stop.is_set():
         try:
-            await session(endpoint, command)
-            log.warning("access point session ended")
+            await session(endpoint, command, stop)
+            if not stop.is_set():
+                log.warning("access point session ended")
             backoff = 1
         except Exception as error:
+            # websockets errors can quote the URL; the handler filter redacts the endpoint.
             log.warning("access point session failed: %s: %s", type(error).__name__, error)
-        report(False, since=utcnow().isoformat(timespec="seconds"))
+        await asyncio.to_thread(report, False, since=utcnow().isoformat(timespec="seconds"))
+        if stop.is_set():
+            break
         delay = backoff + random.uniform(0, backoff / 2)
         log.info("reconnecting in %.0fs", delay)
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(stop.wait(), delay)
         backoff = min(backoff * 2, MAX_BACKOFF)
+    log.info("connector stopped")
 
 
 def main() -> None:

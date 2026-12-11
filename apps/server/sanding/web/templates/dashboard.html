@@ -1,63 +1,104 @@
 {% extends "base.html" %}
 {% block title %}Today{% endblock %}
 {% block content %}
-<h1>{{ profile.name }} · Today</h1>
+{% set tz = owner.timezone %}
+<header class="today-head">
+  <p class="dateline">{{ dateline }}</p>
+  <h1>
+    {% if due %}<em>{{ due|length }}</em> {{ 'thing needs' if due|length == 1 else 'things need' }} you now.
+    {% elif upcoming %}Nothing is due. Next, {{ upcoming[0].title|truncate(40) }} {{ phrase(upcoming[0].next_due_at, tz, now) }}.
+    {% else %}A clear {{ part_of_day }}. Nothing is planned.{% endif %}
+  </h1>
+  <p class="lead">
+    {% if quiet_now %}Quiet hours until {{ owner.quiet_end.strftime('%H:%M') }}: {{ profile.name }} only names reminders you've allowed at night.
+    {% else %}{{ profile.name }} answers on the robot when you ask about your reminders.{% endif %}
+  </p>
+</header>
 
-<section class="grid">
-  <div class="card">
-    <h2>Due now</h2>
-    {% if due %}
-    <ul class="list">
-      {% for occ, rem in due %}
-      <li>
-        <div><strong>{{ rem.title }}</strong><br><span class="muted">due {{ label(occ.scheduled_at, owner.timezone) }}{% if occ.in_quiet_hours %} · quiet hours{% endif %}</span></div>
-        <form method="post" action="/occurrences/{{ occ.id }}/acknowledge">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Done</button>
-        </form>
-      </li>
-      {% endfor %}
-    </ul>
-    {% else %}<p class="muted">Nothing is due.</p>{% endif %}
+<figure class="ribbon" aria-label="Today from midnight to midnight: quiet hours {{ ribbon.quiet }}, {{ ribbon.ticks|length }} reminder{{ '' if ribbon.ticks|length == 1 else 's' }}">
+  <svg viewBox="0 0 1440 40" preserveAspectRatio="none" role="img">
+    <title>Today, {{ ribbon.ticks|length }} reminders; quiet hours {{ ribbon.quiet }}</title>
+    {% for x, w in ribbon.bands %}<rect class="band" x="{{ x }}" y="0" width="{{ w }}" height="40"></rect>{% endfor %}
+    <rect class="track" x="0" y="19.5" width="1440" height="1"></rect>
+    {% for t in ribbon.ticks %}<rect class="tick {{ t.kind }}" x="{{ t.x - 1.5 }}" y="9" width="3" height="22"><title>{{ t.title }}</title></rect>{% endfor %}
+    <rect class="now" x="{{ ribbon.now - 1 }}" y="0" width="2.5" height="40"><title>Now</title></rect>
+  </svg>
+  <div class="ribbon-scale" aria-hidden="true"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+  <figcaption class="ribbon-legend">
+    <span><i class="swatch quiet"></i>Quiet hours {{ ribbon.quiet }}</span>
+    <span><i class="swatch mark"></i>Reminders today</span>
+    <span><i class="swatch nowline"></i>Now</span>
+  </figcaption>
+</figure>
+
+<div class="columns">
+  <div>
+    <section class="section" aria-labelledby="due-h">
+      <div class="section-title"><h2 id="due-h">Due now</h2><span class="count">{{ due|length }}</span></div>
+      {% if due %}
+      <ul class="entries">
+        {% for occ, rem in due %}
+        <li class="entry due">
+          <span class="time">{{ clock(occ.scheduled_at, tz) }}</span>
+          <div>
+            <div class="title">{{ rem.title }}</div>
+            <div class="sub">Due {{ phrase(occ.scheduled_at, tz, now) }}{% if occ.in_quiet_hours %} · during quiet hours{% endif %} · current until {{ phrase(occ.expires_at, tz, now) }}</div>
+          </div>
+          <form method="post" action="/occurrences/{{ occ.id }}/acknowledge" class="inline">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><button class="quiet small">Done</button>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}<p class="empty">Nothing is waiting on you.</p>{% endif %}
+    </section>
+
+    <section class="section" aria-labelledby="next-h">
+      <div class="section-title"><h2 id="next-h">Coming up</h2><span class="count">next 7 days</span></div>
+      {% if groups %}
+        {% for label_, items in groups.items() %}
+        <p class="day-label">{{ label_ }}</p>
+        <ul class="entries">
+          {% for rem in items %}
+          <li class="entry">
+            <span class="time">{{ clock(rem.next_due_at, tz) }}</span>
+            <div>
+              <div class="title">{{ rem.title }}</div>
+              <div class="sub">{{ RECURRENCE_TEXT[rem.recurrence] }}{% if not rem.robot_visible %} · private{% endif %}</div>
+            </div>
+            <a class="meta" href="/reminders/{{ rem.id }}">Edit</a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endfor %}
+      {% else %}<p class="empty">Nothing in the next 7 days. <a href="/reminders">Add a reminder</a></p>{% endif %}
+    </section>
   </div>
 
-  <div class="card">
-    <h2>Next 7 days</h2>
-    {% if upcoming %}
-    <ul class="list">
-      {% for rem in upcoming %}
-      <li><div><strong>{{ rem.title }}</strong><br><span class="muted">{{ label(rem.next_due_at, owner.timezone) }}{% if rem.recurrence != 'none' %} · {{ rem.recurrence }}{% endif %}</span></div></li>
-      {% endfor %}
-    </ul>
-    {% else %}<p class="muted">No upcoming reminders. <a href="/reminders">Add one</a>.</p>{% endif %}
-  </div>
-</section>
+  <aside>
+    <section class="panel" aria-labelledby="robot-h">
+      <h2 id="robot-h">Robot</h2>
+      <dl class="facts">
+        <div><dt>Tool connection</dt><dd>
+          {% if not connector %}<span class="status">Not started</span>
+          {% elif not connector_fresh %}<span class="status bad">Not reporting</span>
+          {% elif connector.info.connected %}<span class="status ok">Connected</span>
+          {% else %}<span class="status bad">Reconnecting</span>{% endif %}</dd></div>
+        <div><dt>Reminder access</dt><dd>
+          {% if owner.robot_reminder_access and owner.robot_access_approved_at %}<span class="status ok">On</span>{% if quiet_now %} <span class="status quiet">quiet hours</span>{% endif %}
+          {% else %}<span class="status">Off</span> · <a href="/settings#robot">Turn on</a>{% endif %}</dd></div>
+        <div><dt>Last asked</dt><dd>{% if last_tool %}{{ when(last_tool.at, tz, now) }} <span class="tag {{ last_tool.outcome }}">{{ last_tool.outcome }}</span>{% else %}<span class="muted">Not yet</span>{% endif %}</dd></div>
+      </dl>
+      <p class="note">On the factory voice route the robot speaks only when you ask. Ask it “What are my reminders?”</p>
+    </section>
 
-<section class="grid">
-  <div class="card">
-    <h2>Robot</h2>
-    <dl>
-      <dt>Voice route</dt><dd>Factory XiaoZhi with Sanding tools</dd>
-      <dt>Tool connector</dt>
-      <dd>{% if connector %}{% if connector.info.connected %}<span class="ok">Connected</span>{% else %}<span class="bad">Disconnected</span>{% endif %} since {{ connector.info.since }}{% else %}<span class="muted">Not started</span>{% endif %}</dd>
-      <dt>Reminder access</dt>
-      <dd>{% if owner.robot_reminder_access %}<span class="ok">On</span>{% else %}<span class="muted">Off</span> · <a href="/settings">change</a>{% endif %}</dd>
-      <dt>Last robot request</dt>
-      <dd>{% if last_tool %}{{ label(last_tool.at, owner.timezone) }} ({{ last_tool.outcome }}){% else %}<span class="muted">None yet</span>{% endif %}</dd>
-    </dl>
-    <p class="muted small">The robot reads reminders only when you ask it. Sanding cannot make it speak first on this route.</p>
-  </div>
-
-  <div class="card">
-    <h2>Recent occurrences</h2>
-    {% if recent %}
-    <table>
-      <tr><th>Reminder</th><th>Scheduled</th><th>State</th></tr>
-      {% for occ, rem in recent %}
-      <tr><td>{{ rem.title }}</td><td>{{ label(occ.scheduled_at, owner.timezone) }}</td><td><span class="tag {{ occ.state }}">{{ occ.state }}</span></td></tr>
-      {% endfor %}
-    </table>
-    {% else %}<p class="muted">None yet.</p>{% endif %}
-    <p class="muted small">Scheduler: {% if worker_fresh %}<span class="ok">running</span>{% else %}<span class="bad">not reporting</span>{% endif %}</p>
-  </div>
-</section>
+    <section class="panel" aria-labelledby="sched-h">
+      <h2 id="sched-h">Scheduler</h2>
+      <dl class="facts">
+        <div><dt>Status</dt><dd>{% if worker_fresh %}<span class="status ok">Running</span>{% else %}<span class="status bad">Not reporting</span>{% endif %}</dd></div>
+        {% if recent %}<div><dt>Last occurrence</dt><dd>{{ recent[0][1].title|truncate(28) }} <span class="tag {{ recent[0][0].state }}">{{ recent[0][0].state }}</span></dd></div>{% endif %}
+      </dl>
+    </section>
+  </aside>
+</div>
 {% endblock %}

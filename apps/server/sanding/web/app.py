@@ -4,6 +4,7 @@ Run: uvicorn sanding.web.app:app
 """
 
 import secrets
+import threading
 import time
 from datetime import time as dtime, timedelta
 from pathlib import Path
@@ -20,12 +21,39 @@ from .. import security, services
 from ..config import settings
 from ..db import session_factory
 from ..models import Heartbeat, Owner
-from ..scheduling import utcnow
-from ..timefmt import input_value, label
+from ..scheduling import in_quiet_hours, utcnow
+from ..timefmt import clock, dateline, day, input_value, label, local, part_of_day, phrase, when, zone
 
 HERE = Path(__file__).parent
 templates = Jinja2Templates(directory=HERE / "templates")
-templates.env.globals.update(label=label, input_value=input_value)
+templates.env.globals.update(label=label, input_value=input_value, clock=clock, day=day, when=when, zone=zone,
+                             phrase=phrase)
+NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/identity", "Companion"), ("/settings", "Settings"),
+       ("/audit", "Audit"))
+RECURRENCE_TEXT = {"none": "Once", "daily": "Every day", "weekdays": "Weekdays", "weekly": "Every week"}
+templates.env.globals.update(NAV=NAV, RECURRENCE_TEXT=RECURRENCE_TEXT)
+
+
+def _minutes(moment, tz_name) -> int:
+    value = local(moment, tz_name)
+    return value.hour * 60 + value.minute
+
+
+def day_ribbon(owner, now, marks) -> dict:
+    """Geometry for the 24-hour ribbon (minutes 0-1440): quiet-hours bands, now, and today's reminders."""
+    start = owner.quiet_start.hour * 60 + owner.quiet_start.minute
+    end = owner.quiet_end.hour * 60 + owner.quiet_end.minute
+    if start == end:
+        bands = []
+    elif start < end:
+        bands = [(start, end - start)]
+    else:  # wraps midnight
+        bands = [(0, end), (start, 1440 - start)]
+    today = local(now, owner.timezone).date()
+    ticks = [{"x": _minutes(moment, owner.timezone), "title": f"{clock(moment, owner.timezone)} · {title}", "kind": kind}
+             for moment, title, kind in marks if local(moment, owner.timezone).date() == today]
+    return {"bands": bands, "now": _minutes(now, owner.timezone), "ticks": ticks,
+            "quiet": f"{owner.quiet_start:%H:%M}–{owner.quiet_end:%H:%M}"}
 
 app = FastAPI(title="Sanding", docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
@@ -45,7 +73,10 @@ SECURITY_HEADERS = {
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 }
 _ip_failures: dict[str, list[float]] = {}
+_ip_lock = threading.Lock()
 IP_WINDOW, IP_LIMIT = 900, 20
+# Argon2 verification is memory-hard; bound how many run at once so a burst cannot exhaust the container.
+_password_checks = threading.BoundedSemaphore(2)
 
 
 @app.middleware("http")
@@ -91,8 +122,10 @@ def check_csrf(request: Request, token: str) -> None:
     if not expected or not secrets.compare_digest(expected, token or ""):
         raise HTTPException(403, "Invalid form token. Reload the page and try again.")
     origin = request.headers.get("origin")
-    if origin and urlsplit(origin).netloc != request.url.netloc:
-        raise HTTPException(403, "Cross-origin form submission rejected.")
+    if origin is not None:
+        sent = urlsplit(origin)
+        if (sent.scheme, sent.netloc) != (request.url.scheme, request.url.netloc):
+            raise HTTPException(403, "Cross-origin form submission rejected.")
 
 
 def current_owner(request: Request, session=Depends(db)) -> Owner:
@@ -101,7 +134,7 @@ def current_owner(request: Request, session=Depends(db)) -> Owner:
         request.session.clear()
         raise LoginRequired()
     owner = session.get(Owner, owner_id)
-    if owner is None:
+    if owner is None or request.session.get("epoch") != owner.session_epoch:
         request.session.clear()
         raise LoginRequired()
     return owner
@@ -109,6 +142,7 @@ def current_owner(request: Request, session=Depends(db)) -> Owner:
 
 def page(request: Request, name: str, **context):
     context.setdefault("flash", request.session.pop("flash", None))
+    context.setdefault("path", request.url.path)
     return templates.TemplateResponse(request, name, {"csrf": csrf_token(request), **context})
 
 
@@ -124,15 +158,30 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def ip_throttled(ip: str) -> bool:
+def ip_attempt(ip: str) -> float | None:
+    """Count an attempt before checking it, so a burst in flight is limited too. None means throttled."""
     now = time.time()
-    recent = [t for t in _ip_failures.get(ip, []) if now - t < IP_WINDOW]
-    _ip_failures[ip] = recent
-    return len(recent) >= IP_LIMIT
+    with _ip_lock:
+        recent = [t for t in _ip_failures.get(ip, []) if now - t < IP_WINDOW]
+        if len(recent) >= IP_LIMIT:
+            _ip_failures[ip] = recent
+            return None
+        recent.append(now)
+        _ip_failures[ip] = recent
+        return now
 
 
-def ip_failed(ip: str) -> None:
-    _ip_failures.setdefault(ip, []).append(time.time())
+def ip_succeeded(ip: str, stamp: float) -> None:
+    with _ip_lock:
+        with_stamp = _ip_failures.get(ip, [])
+        if stamp in with_stamp:
+            with_stamp.remove(stamp)
+
+
+def lock_owner_row(session, owner_id) -> Owner | None:
+    """Load the owner with a row lock, so failure counters and the TOTP step update atomically."""
+    return session.scalar(select(Owner).where(Owner.id == owner_id).with_for_update()
+                          .execution_options(populate_existing=True))
 
 
 # --- Health ------------------------------------------------------------------
@@ -166,21 +215,28 @@ def login(request: Request, username: str = Form(""), password: str = Form(""), 
           session=Depends(db)):
     check_csrf(request, csrf)
     ip = client_ip(request)
-    if ip_throttled(ip):
+    stamp = ip_attempt(ip)
+    if stamp is None:
         return page(request, "login.html", error="Too many attempts. Try again later.")
-    owner = session.scalar(select(Owner).where(Owner.username == username.strip()))
-    ok = security.verify_password(owner.password_hash if owner else None, password)
-    if owner and security.is_locked(owner):
-        ok = False
+    if not _password_checks.acquire(timeout=10):
+        return page(request, "login.html", error="The server is busy. Try again in a moment.")
+    try:
+        owner_id = session.scalar(select(Owner.id).where(Owner.username == username.strip()[:64]))
+        owner = lock_owner_row(session, owner_id) if owner_id else None
+        if owner and security.is_locked(owner):
+            ok = False  # locked: no password verification at all
+        else:
+            ok = security.verify_password(owner.password_hash if owner else None, password[:1024])
+    finally:
+        _password_checks.release()
     if not ok:
-        ip_failed(ip)
         if owner:
             security.record_failure(owner)
             services.audit(session, actor="owner", action="auth.password", outcome="denied", owner_id=owner.id)
         return page(request, "login.html", error="Incorrect username or password, or the account is locked.")
+    ip_succeeded(ip, stamp)
     request.session.clear()
-    request.session["pending_owner"] = str(owner.id)
-    request.session["pending_at"] = time.time()
+    request.session.update(pending_owner=str(owner.id), pending_at=time.time(), pending_epoch=owner.session_epoch)
     return back("/login/mfa")
 
 
@@ -198,23 +254,36 @@ def mfa(request: Request, code: str = Form(""), csrf: str = Form(""), session=De
     if not pending or time.time() - started > 300:
         request.session.clear()
         return back("/login")
-    owner = session.get(Owner, pending)
-    if owner is None or security.is_locked(owner) or not security.verify_totp(owner, code):
-        ip_failed(client_ip(request))
-        if owner:
-            security.record_failure(owner)
-            services.audit(session, actor="owner", action="auth.mfa", outcome="denied", owner_id=owner.id)
+    ip = client_ip(request)
+    stamp = ip_attempt(ip)
+    if stamp is None:
+        return page(request, "mfa.html", error="Too many attempts. Try again later.")
+    owner = lock_owner_row(session, pending)
+    if owner is None or request.session.get("pending_epoch") != owner.session_epoch:
+        request.session.clear()  # password changed, MFA reset or signed out everywhere since the password step
+        return back("/login")
+    if security.is_locked(owner) or not security.verify_totp(owner, code):
+        security.record_failure(owner)
+        services.audit(session, actor="owner", action="auth.mfa", outcome="denied", owner_id=owner.id)
         return page(request, "mfa.html", error="That code is not valid. Use a new code from your authenticator.")
+    ip_succeeded(ip, stamp)
     security.record_success(owner)
     services.audit(session, actor="owner", action="auth.login", owner_id=owner.id)
     request.session.clear()
-    request.session.update(owner_id=str(owner.id), auth_at=time.time(), csrf=secrets.token_urlsafe(32))
+    request.session.update(owner_id=str(owner.id), auth_at=time.time(), epoch=owner.session_epoch,
+                           csrf=secrets.token_urlsafe(32))
     return back("/")
 
 
 @app.post("/logout")
-def logout(request: Request, csrf: str = Form("")):
+def logout(request: Request, csrf: str = Form(""), session=Depends(db)):
+    """Sign out everywhere: every issued session for this owner stops working."""
     check_csrf(request, csrf)
+    owner_id = request.session.get("owner_id")
+    owner = lock_owner_row(session, owner_id) if owner_id else None
+    if owner is not None and request.session.get("epoch") == owner.session_epoch:
+        security.revoke_sessions(owner)
+        services.audit(session, actor="owner", action="auth.logout", owner_id=owner.id)
     request.session.clear()
     return back("/login")
 
@@ -223,14 +292,25 @@ def logout(request: Request, csrf: str = Form("")):
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request, owner=Depends(current_owner), session=Depends(db)):
+    now = utcnow()
     connector = session.get(Heartbeat, "mcp_connector")
     worker = session.get(Heartbeat, "worker")
-    return page(request, "dashboard.html", owner=owner, due=services.due_now(session, owner),
-                upcoming=services.upcoming(session, owner, within=timedelta(days=7), limit=10),
-                recent=services.recent_occurrences(session, owner, limit=10), connector=connector, worker=worker,
-                worker_fresh=bool(worker and utcnow() - worker.beat_at < timedelta(minutes=2)),
+    connector_fresh = bool(connector and now - connector.beat_at < timedelta(minutes=3))
+    due = services.due_now(session, owner, now=now)
+    upcoming = services.upcoming(session, owner, within=timedelta(days=7), limit=12, now=now)
+    recent = services.recent_occurrences(session, owner, limit=8)
+    marks = ([(occ.scheduled_at, rem.title, occ.state) for occ, rem in recent]
+             + [(rem.next_due_at, rem.title, "upcoming") for rem in upcoming])
+    groups: dict[str, list] = {}
+    for rem in upcoming:
+        groups.setdefault(day(rem.next_due_at, owner.timezone, now), []).append(rem)
+    return page(request, "dashboard.html", owner=owner, now=now, due=due, upcoming=upcoming, groups=groups,
+                recent=recent, connector=connector, connector_fresh=connector_fresh, worker=worker,
+                worker_fresh=bool(worker and now - worker.beat_at < timedelta(minutes=2)),
                 last_tool=services.last_audit(session, owner, "tool.sanding_reminders"),
-                profile=services.active_profile(session, owner))
+                profile=services.active_profile(session, owner), dateline=dateline(now, owner.timezone),
+                part_of_day=part_of_day(now, owner.timezone), ribbon=day_ribbon(owner, now, marks),
+                quiet_now=in_quiet_hours(now, owner.timezone, owner.quiet_start, owner.quiet_end))
 
 
 @app.get("/reminders", response_class=HTMLResponse)
@@ -239,19 +319,21 @@ def reminders(request: Request, owner=Depends(current_owner), session=Depends(db
                 editing=None)
 
 
-def _reminder_form(owner, title, notes, due_local, recurrence, speak_in_quiet_hours):
+def _reminder_form(owner, title, notes, due_local, recurrence, speak_in_quiet_hours, hide_from_robot):
     return dict(title=title, notes=notes, due_at=services.parse_local(due_local, owner.timezone),
-                recurrence=recurrence, speak_in_quiet_hours=speak_in_quiet_hours == "on")
+                recurrence=recurrence, speak_in_quiet_hours=speak_in_quiet_hours == "on",
+                robot_visible=hide_from_robot != "on")
 
 
 @app.post("/reminders")
 def create_reminder(request: Request, title: str = Form(""), notes: str = Form(""), due_local: str = Form(""),
-                    recurrence: str = Form("none"), speak_in_quiet_hours: str = Form(""), csrf: str = Form(""),
+                    recurrence: str = Form("none"), speak_in_quiet_hours: str = Form(""),
+                    hide_from_robot: str = Form(""), csrf: str = Form(""),
                     owner=Depends(current_owner), session=Depends(db)):
     check_csrf(request, csrf)
     try:
         services.create_reminder(session, owner, **_reminder_form(owner, title, notes, due_local, recurrence,
-                                                                  speak_in_quiet_hours))
+                                                                  speak_in_quiet_hours, hide_from_robot))
     except ValueError as error:
         flash(request, str(error), "error")
         return back("/reminders")
@@ -272,11 +354,12 @@ def edit_reminder_form(request: Request, reminder_id: str, owner=Depends(current
 @app.post("/reminders/{reminder_id}")
 def edit_reminder(request: Request, reminder_id: str, title: str = Form(""), notes: str = Form(""),
                   due_local: str = Form(""), recurrence: str = Form("none"), speak_in_quiet_hours: str = Form(""),
-                  csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db)):
+                  hide_from_robot: str = Form(""), csrf: str = Form(""), owner=Depends(current_owner),
+                  session=Depends(db)):
     check_csrf(request, csrf)
     try:
-        services.update_reminder(session, owner, reminder_id, **_reminder_form(owner, title, notes, due_local,
-                                                                               recurrence, speak_in_quiet_hours))
+        services.update_reminder(session, owner, reminder_id, **_reminder_form(
+            owner, title, notes, due_local, recurrence, speak_in_quiet_hours, hide_from_robot))
     except services.NotFound:
         raise HTTPException(404, "Reminder not found.")
     except ValueError as error:
@@ -303,9 +386,11 @@ def acknowledge(request: Request, occurrence_id: str, csrf: str = Form(""), owne
                 session=Depends(db)):
     check_csrf(request, csrf)
     try:
-        services.acknowledge(session, owner, occurrence_id)
+        done = services.acknowledge(session, owner, occurrence_id)
     except (services.NotFound, ValueError):
         raise HTTPException(404, "Occurrence not found.")
+    flash(request, "Marked done." if done else "That reminder is no longer due; nothing changed.",
+          "ok" if done else "error")
     return back("/")
 
 
@@ -347,20 +432,29 @@ def settings_page(request: Request, owner=Depends(current_owner)):
 
 @app.post("/settings")
 def save_settings(request: Request, timezone: str = Form(""), quiet_start: str = Form(""), quiet_end: str = Form(""),
-                  robot_reminder_access: str = Form(""), csrf: str = Form(""), owner=Depends(current_owner),
-                  session=Depends(db)):
+                  robot_reminder_access: str = Form(""), robot_terms_reviewed: str = Form(""), csrf: str = Form(""),
+                  owner=Depends(current_owner), session=Depends(db)):
     check_csrf(request, csrf)
-    try:
-        owner.timezone = services.check_timezone(timezone.strip())
-        owner.quiet_start = dtime.fromisoformat(quiet_start)
-        owner.quiet_end = dtime.fromisoformat(quiet_end)
+    try:  # validate everything before changing anything
+        new_timezone = services.check_timezone(timezone.strip())
+        new_start, new_end = dtime.fromisoformat(quiet_start), dtime.fromisoformat(quiet_end)
     except ValueError as error:
-        flash(request, str(error), "error")
+        flash(request, f"Settings not saved: {error}", "error")
         return back("/settings")
     access = robot_reminder_access == "on"
+    if access and not owner.robot_access_approved_at and robot_terms_reviewed != "on":
+        flash(request, "Settings not saved: confirm that you reviewed the vendor's data terms before turning on "
+                       "robot access.", "error")
+        return back("/settings")
     changed = access != owner.robot_reminder_access
+    owner.timezone, owner.quiet_start, owner.quiet_end = new_timezone, new_start, new_end
     owner.robot_reminder_access = access
-    services.audit(session, actor="owner", action="settings.update", owner_id=owner.id,
+    if access and not owner.robot_access_approved_at:
+        owner.robot_access_approved_at = utcnow()
+    elif not access:
+        owner.robot_access_approved_at = None  # turning it back on needs a fresh confirmation
+    services.audit(session, actor="owner", action="settings.update", owner_id=owner.id, timezone=new_timezone,
+                   quiet_start=new_start.isoformat(), quiet_end=new_end.isoformat(),
                    robot_reminder_access=access, robot_access_changed=changed)
     flash(request, "Settings saved.")
     return back("/settings")

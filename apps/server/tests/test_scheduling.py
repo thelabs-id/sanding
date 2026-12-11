@@ -100,3 +100,77 @@ def test_owner_scoping(session):
         raise AssertionError("bob must not see alice's reminder")
     except services.NotFound:
         pass
+
+
+def test_dst_gap_moves_one_day_only():
+    from datetime import time as t
+    from zoneinfo import ZoneInfo
+    ny = "America/New_York"
+    first = datetime(2027, 3, 13, 7, 30, tzinfo=UTC)  # Sat 02:30 EST
+    gap_day = scheduling.next_after(first, "daily", ny, t(2, 30))
+    after = scheduling.next_after(gap_day, "daily", ny, t(2, 30))
+    local = lambda d: d.astimezone(ZoneInfo(ny)).strftime("%m-%d %H:%M")
+    assert local(gap_day) == "03-14 03:30"  # 02:30 does not exist that day
+    assert local(after) == "03-15 02:30"    # and the chosen time returns afterwards
+
+
+def test_rescheduling_cancels_the_old_due_occurrence(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    reminder = services.create_reminder(session, owner, title="Call", notes="", recurrence="none",
+                                        due_at=now - timedelta(seconds=10), now=now - timedelta(minutes=1))
+    session.commit()
+    scheduling.record_due(session)
+    session.commit()
+    services.update_reminder(session, owner, reminder.id, title="Call", notes="", recurrence="none",
+                             due_at=now + timedelta(days=1), speak_in_quiet_hours=False)
+    session.commit()
+    assert services.due_now(session, owner) == []
+    assert [o.state for o in session.scalars(select(ReminderOccurrence))] == ["cancelled"]
+    assert reminder.status == "active" and reminder.next_due_at == now + timedelta(days=1)
+
+
+def test_cancelled_reminder_cannot_be_edited_back_to_life(session):
+    owner = make_owner(session)
+    reminder = services.create_reminder(session, owner, title="x", notes="", recurrence="daily",
+                                        due_at=datetime.now(UTC) + timedelta(hours=1))
+    services.cancel_reminder(session, owner, reminder.id)
+    session.commit()
+    try:
+        services.update_reminder(session, owner, reminder.id, title="x", notes="", recurrence="daily",
+                                 due_at=datetime.now(UTC) + timedelta(hours=2), speak_in_quiet_hours=False)
+        raise AssertionError("edited a cancelled reminder")
+    except ValueError:
+        pass
+
+
+def test_due_and_upcoming_bounds_without_worker(session):
+    owner = make_owner(session)
+    now = datetime(2026, 12, 11, 2, 0, tzinfo=UTC)
+    services.create_reminder(session, owner, title="Old", notes="", recurrence="none", due_at=now,
+                             now=now - timedelta(minutes=5))
+    session.commit()
+    scheduling.record_due(session, now=now + timedelta(minutes=1))
+    session.commit()
+    later = now + timedelta(hours=13)  # past expiry; the worker has not swept yet
+    assert services.due_now(session, owner, now=later) == []
+    services.create_reminder(session, owner, title="Overdue", notes="", recurrence="daily",
+                             due_at=later - timedelta(hours=1), now=later - timedelta(hours=2))
+    session.commit()
+    assert services.upcoming(session, owner, now=later) == []
+
+
+def test_acknowledge_does_not_overwrite_expiry(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    services.create_reminder(session, owner, title="x", notes="", recurrence="none", due_at=now - timedelta(seconds=5),
+                             now=now - timedelta(minutes=1))
+    session.commit()
+    scheduling.record_due(session)
+    session.commit()
+    occurrence = session.scalars(select(ReminderOccurrence)).one()
+    scheduling.expire_stale(session, now=now + timedelta(days=1))
+    session.commit()
+    assert services.acknowledge(session, owner, occurrence.id) is False
+    session.refresh(occurrence)
+    assert occurrence.state == "expired"

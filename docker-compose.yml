@@ -24,7 +24,8 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sanding -d sanding"]
+      # TCP, not the socket: the image's temporary init server listens on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U sanding -d sanding && psql -h 127.0.0.1 -U sanding -d sanding -Atc 'select 1' >/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 10

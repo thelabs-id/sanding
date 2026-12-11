@@ -25,19 +25,28 @@ def occurrence_id(reminder_id: uuid.UUID, scheduled_at: datetime) -> uuid.UUID:
     return uuid.uuid5(OCCURRENCE_NAMESPACE, f"{reminder_id}:{instant}")
 
 
-def next_after(scheduled_at: datetime, recurrence: str, tz_name: str) -> datetime | None:
-    """Next occurrence, keeping the same local wall-clock time in the reminder's timezone."""
+def wall_time(reminder: Reminder) -> time:
+    """The local time of day the owner chose, kept across DST transitions."""
+    return reminder.first_due_at.astimezone(ZoneInfo(reminder.timezone)).time().replace(tzinfo=None)
+
+
+def next_after(scheduled_at: datetime, recurrence: str, tz_name: str, anchor: time | None = None) -> datetime | None:
+    """Next occurrence at the anchor wall-clock time in the reminder's timezone.
+
+    The anchor (the owner's chosen time of day) is re-applied on every step, so a
+    time that falls in a DST gap moves for that day only and returns afterwards.
+    """
     if recurrence == "none":
         return None
     tz = ZoneInfo(tz_name)
     local = scheduled_at.astimezone(tz)
+    anchor = anchor or local.time().replace(tzinfo=None)
     step = {"daily": 1, "weekdays": 1, "weekly": 7}[recurrence]
     candidate = local.date() + timedelta(days=step)
     if recurrence == "weekdays":
         while candidate.weekday() >= 5:
             candidate += timedelta(days=1)
-    wall = datetime.combine(candidate, local.timetz().replace(tzinfo=None), tzinfo=tz)
-    return wall.astimezone(timezone.utc)
+    return datetime.combine(candidate, anchor, tzinfo=tz).astimezone(timezone.utc)
 
 
 def expiry_for(scheduled_at: datetime, following: datetime | None) -> datetime:
@@ -68,9 +77,10 @@ def record_due(session: Session, now: datetime | None = None, limit: int = 100) 
     recorded = 0
     for reminder in reminders:
         owner = session.get(Owner, reminder.owner_id)
+        anchor = wall_time(reminder)
         scheduled = reminder.next_due_at
         for _ in range(MAX_CATCH_UP):
-            following = next_after(scheduled, reminder.recurrence, reminder.timezone)
+            following = next_after(scheduled, reminder.recurrence, reminder.timezone, anchor)
             expires = expiry_for(scheduled, following)
             result = session.execute(
                 insert(ReminderOccurrence)
@@ -109,10 +119,8 @@ def expire_stale(session: Session, now: datetime | None = None) -> int:
     return len(result.all())
 
 
-def cancel_pending(session: Session, reminder: Reminder) -> int:
-    """Cancelling a reminder cancels its pending occurrences."""
-    reminder.status = "cancelled"
-    reminder.next_due_at = None
+def cancel_open_occurrences(session: Session, reminder: Reminder) -> int:
+    """Cancel occurrences that are still due, e.g. when a reminder is cancelled or rescheduled."""
     result = session.execute(
         update(ReminderOccurrence)
         .where(ReminderOccurrence.reminder_id == reminder.id, ReminderOccurrence.state == "due")
@@ -120,3 +128,10 @@ def cancel_pending(session: Session, reminder: Reminder) -> int:
         .returning(ReminderOccurrence.id)
     )
     return len(result.all())
+
+
+def cancel_pending(session: Session, reminder: Reminder) -> int:
+    """Cancelling a reminder cancels its pending occurrences."""
+    reminder.status = "cancelled"
+    reminder.next_due_at = None
+    return cancel_open_occurrences(session, reminder)

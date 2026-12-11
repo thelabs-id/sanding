@@ -41,16 +41,35 @@ Install `infrastructure/deployment/Caddyfile` as `/etc/caddy/Caddyfile` and relo
 ```sh
 docker compose run --rm -it api python -m sanding.cli create-owner <username>
 ```
-The command prompts for a password of at least 12 characters. It prints a TOTP secret once. Add the secret to an authenticator app. Set `SANDING_MCP_OWNER=<username>` in `/etc/sanding/app.env` and run `docker compose up -d mcp`. Other commands are `reset-mfa`, `set-password` and `unlock`. Five failed sign-in steps lock the account for 15 minutes.
+The command asks for a password of at least 12 characters, then prints a QR code and a setup key, shown once. Scan the QR code with an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password), or choose "Enter a setup key" and type the key. Set `SANDING_MCP_OWNER=<username>` in the app environment file and run `docker compose up -d mcp`.
+
+Other commands: `reset-mfa` (new authenticator secret), `set-password` and `unlock`. `reset-mfa` and `set-password` sign out every session. Signing out of the console also signs out every other session. Five failed sign-in steps lock the account for 15 minutes; at most two password checks run at once, and each address is limited to 20 attempts per 15 minutes.
 
 ## Robot access
-The `mcp` connector publishes `sanding_reminders` to the factory XiaoZhi agent. The tool returns nothing personal until the owner turns on **Settings → Robot access**. When access is on, the vendor receives reminder titles and times, but never notes. Review the vendor's terms before enabling it for personal data ([SECURITY.md](SECURITY.md)). Every call is audited without reminder text. Run only one connector per access point.
+The `mcp` connector publishes `sanding_reminders` to the factory XiaoZhi agent. The tool returns nothing personal until the owner turns on **Settings → Robot access** and confirms reviewing the vendor's terms, processing location and retention. That approval is recorded with a timestamp and cleared when access is turned off. The vendor then receives reminder titles and times, never notes. Reminders marked **Keep private from the robot** are never returned. During quiet hours, only reminders allowed in quiet hours are named; the others are only counted. Every call, including refused and unknown-tool calls, is audited without reminder text, argument values or vendor-supplied strings. Run only one connector per access point.
 
 ## Backup and restore
-- `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB. The script writes a checksummed `pg_dump` to `/var/backups/sanding` and keeps 30 days.
-- `sanding-restore-drill.sh [dump]` restores the newest backup into a throwaway container and prints row counts and the schema version. Run a drill after the first backup and after each schema change.
-- To restore for real, stop `api`, `worker` and `mcp`. Restore into `postgres` with `pg_restore --clean`. Start the services again and verify identity and reminders in the console.
-- **Open:** encrypted offsite copies (SECURITY.md) need a chosen destination. Until then, backups live on the same VPS and do not protect against losing the VPS.
+Backups are encrypted with [age](https://age-encryption.org) to a public key; the private key stays offline, so neither the VPS nor the offsite store can read them.
+
+One-time setup, as root:
+```sh
+age-keygen -o sanding-backup.key        # on an offline machine; store this key safely, e.g. in a password manager
+# copy only its "public key: age1..." line to the VPS:
+echo 'age1...' > /etc/sanding/backup-recipients.txt
+rclone config --config /etc/sanding/rclone.conf   # add the offsite remote (S3, B2, Google Drive...)
+echo 'OFFSITE_REMOTE=<remote>:<bucket-or-folder>' > /etc/sanding/backup.env
+chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
+```
+- `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk), keeps 30 days locally and offsite. It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
+- `sanding-restore-drill.sh <private-key-file> [backup]` decrypts the newest backup into a throwaway container and prints row counts and the schema version. Run it after setup and after each schema change, then remove the key file from the VPS.
+- To restore for real, stop `api`, `worker` and `mcp`, restore into `postgres` with `pg_restore --clean`, start the services and verify identity and reminders in the console. `SANDING_DATA_KEY` is not in the backup; restore it from its own offline copy.
+
+## Tests
+The tests erase every table before each test. They refuse to run unless `SANDING_TEST_DATABASE_URL` points to a database whose name ends in `_test`; they never use `DATABASE_URL`:
+```sh
+docker run --rm --network <net> -e SANDING_TEST_DATABASE_URL=postgresql+psycopg://sanding:...@<host>/sanding_test \
+  sanding-server:local python -m pytest -q
+```
 
 ## Rollback
 Redeploy the previous release export and run `docker compose up -d --build`. Migrations are reversible with `docker compose run --rm migrate alembic downgrade <revision>`. Take a backup before any schema change.
