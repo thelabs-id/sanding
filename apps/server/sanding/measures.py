@@ -2,7 +2,8 @@
 
 Targets are the provisional values in REQUIREMENTS.md; the owner agrees the final
 thresholds before the pilot. Every figure is computed from records Sanding keeps
-itself, and each one says what it does not cover.
+itself, and each one says what it does not cover. Where the evidence is missing or
+too short, a target reads "not enough data" rather than passing.
 """
 
 import math
@@ -19,10 +20,12 @@ VOICE_TARGET_P95 = 5.0          # NFR-01: seconds, end of utterance to first sub
 DISPATCH_TARGET_SECONDS = 60    # NFR-02: recorded within 60 s ...
 DISPATCH_TARGET_SHARE = 0.95    # ... for at least 95% of due occurrences
 UPTIME_TARGET = 0.99            # NFR-03: monthly
+MONTH_DAYS = 30                 # NFR-03 is graded over a trailing 30-day month, whatever the page shows
 RTO_HOURS, RPO_HOURS = 4, 24    # NFR-04 (proposed)
 MIN_SAMPLES = 20                # below this a percentile or share is reported as "not enough data"
 UPTIME_KEEP_DAYS = 400
 DRILL = "ops.restore_drill"
+MINUTE = timedelta(minutes=1)
 
 
 def percentile(values: list[float], share: float) -> float | None:
@@ -38,29 +41,47 @@ def minute_of(moment: datetime) -> datetime:
 
 
 # --- NFR-03: availability -------------------------------------------------------
+# The scheduler tick and the API probe run independently (worker.py) and write separate columns.
 
-def record_minute(session: Session, now: datetime, api_ok: bool | None) -> None:
-    """Called by the worker on each tick. Within a minute, one failed API probe marks the minute failed."""
-    stmt = insert(UptimeMinute).values(minute=minute_of(now), api_ok=api_ok)
-    stmt = stmt.on_conflict_do_update(index_elements=["minute"], set_={"api_ok": case(
-        (stmt.excluded.api_ok.is_(None), UptimeMinute.api_ok),
-        (UptimeMinute.api_ok.is_(False), False),
-        else_=stmt.excluded.api_ok)})
-    session.execute(stmt)
+def mark_scheduler(session: Session, now: datetime) -> None:
+    stmt = insert(UptimeMinute).values(minute=minute_of(now), scheduler_ok=True)
+    session.execute(stmt.on_conflict_do_update(index_elements=["minute"], set_={"scheduler_ok": True}))
+
+
+def mark_api(session: Session, started: datetime, ok: bool) -> None:
+    """Record a probe in the minute it started; one failed probe marks its minute failed."""
+    stmt = insert(UptimeMinute).values(minute=minute_of(started), api_ok=ok)
+    session.execute(stmt.on_conflict_do_update(index_elements=["minute"], set_={"api_ok": case(
+        (UptimeMinute.api_ok.is_(False), False), else_=stmt.excluded.api_ok)}))
 
 
 def prune_minutes(session: Session, now: datetime) -> None:
     session.execute(delete(UptimeMinute).where(UptimeMinute.minute < now - timedelta(days=UPTIME_KEEP_DAYS)))
 
 
+def _first_sample(session: Session) -> datetime | None:
+    return session.scalar(select(UptimeMinute.minute).order_by(UptimeMinute.minute).limit(1))
+
+
+def _samples(session: Session, start: datetime, end: datetime) -> dict[datetime, tuple[bool, bool | None]]:
+    return {m: (s, a) for m, s, a in session.execute(
+        select(UptimeMinute.minute, UptimeMinute.scheduler_ok, UptimeMinute.api_ok)
+        .where(UptimeMinute.minute >= start, UptimeMinute.minute < end))}
+
+
 @dataclass
 class Uptime:
     expected: int = 0               # whole minutes in the window since measuring began
-    up: int = 0                     # minutes with a worker sample and no failed API probe
-    no_sample: int = 0              # worker, database or VPS down
-    api_failed: int = 0             # worker ran but the API probe failed
+    up: int = 0                     # scheduler ran and the API probe passed
+    scheduler_down: int = 0         # no scheduler tick: worker, database or VPS down
+    api_failed: int = 0             # scheduler ran, the API probe failed
+    api_unchecked: int = 0          # scheduler ran, no API probe ran: not evidence of availability
     since: datetime | None = None   # start of the measured window
     outages: list[tuple[datetime, int]] = field(default_factory=list)  # (start, minutes), newest first
+
+    @property
+    def down(self) -> int:
+        return self.expected - self.up
 
     @property
     def share(self) -> float | None:
@@ -68,52 +89,37 @@ class Uptime:
 
 
 def uptime(session: Session, now: datetime, days: int) -> Uptime:
-    end = minute_of(now)  # the current minute is still in progress and is not counted
-    first = session.scalar(select(UptimeMinute.minute).order_by(UptimeMinute.minute).limit(1))
-    if first is None:
+    end = minute_of(now)  # the minute in progress is not counted
+    first = _first_sample(session)
+    if first is None or first >= end:
         return Uptime()
     start = max(end - timedelta(days=days), first)
-    rows = dict(session.execute(select(UptimeMinute.minute, UptimeMinute.api_ok)
-                                .where(UptimeMinute.minute >= start, UptimeMinute.minute < end)).all())
+    rows = _samples(session, start, end)
     result = Uptime(since=start)
     run_start, run = None, 0
     moment = start
     while moment < end:
         result.expected += 1
-        if moment not in rows:
-            result.no_sample += 1
-            down = True
-        elif rows[moment] is False:
+        scheduler_ok, api_ok = rows.get(moment, (False, None))
+        if not scheduler_ok:
+            result.scheduler_down += 1
+        elif api_ok is False:
             result.api_failed += 1
-            down = True
+        elif api_ok is None:
+            result.api_unchecked += 1
         else:
             result.up += 1
-            down = False
-        if down:
-            run_start, run = (run_start or moment), run + 1
-        elif run:
-            result.outages.append((run_start, run))
+        if scheduler_ok and api_ok:
+            if run:
+                result.outages.append((run_start, run))
             run_start, run = None, 0
-        moment += timedelta(minutes=1)
+        else:
+            run_start, run = (run_start or moment), run + 1
+        moment += MINUTE
     if run:
         result.outages.append((run_start, run))
     result.outages.reverse()
     return result
-
-
-def downtime_minutes(session: Session, start: datetime, end: datetime) -> set[datetime]:
-    """Minutes in [start, end) with no sample or a failed probe, within the measured period."""
-    first = session.scalar(select(UptimeMinute.minute).order_by(UptimeMinute.minute).limit(1))
-    if first is None:
-        return set()
-    rows = dict(session.execute(select(UptimeMinute.minute, UptimeMinute.api_ok)
-                                .where(UptimeMinute.minute >= start, UptimeMinute.minute < end)).all())
-    down, moment = set(), max(minute_of(start), first)
-    while moment < end:
-        if rows.get(moment, False) is False:
-            down.add(moment)
-        moment += timedelta(minutes=1)
-    return down
 
 
 # --- NFR-02: reminder dispatch ---------------------------------------------------
@@ -122,11 +128,12 @@ def downtime_minutes(session: Session, start: datetime, end: datetime) -> set[da
 class Dispatch:
     counted: int = 0
     on_time: int = 0
+    unrecorded: int = 0             # overdue by more than the target and still not recorded: misses
     p95_seconds: float | None = None
     worst_seconds: float | None = None
-    excluded_backdated: int = 0     # scheduled before the reminder existed: caught up on creation
-    excluded_downtime: int = 0      # scheduled while the worker, database or VPS was down
-    late: list[tuple[datetime, float]] = field(default_factory=list)  # (scheduled_at, seconds), worst first
+    excluded_backdated: int = 0     # due before the reminder existed: caught up on creation
+    excluded_downtime: int = 0      # the scheduler was down within the occurrence's 60-second deadline
+    late: list[tuple[datetime, float, bool]] = field(default_factory=list)  # (due, seconds, recorded)
 
     @property
     def share(self) -> float | None:
@@ -134,44 +141,58 @@ class Dispatch:
 
 
 def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispatch:
-    since = now - timedelta(days=days)
-    rows = session.execute(
+    """Occurrences due in whole minutes of the window whose 60-second deadline has passed.
+
+    Only scheduler evidence excuses an occurrence ("while the VPS scheduler and database are
+    available"): a failing API probe does not, and downtime after the deadline does not either.
+    """
+    start = minute_of(now) - timedelta(days=days)
+    cutoff = min(minute_of(now), now - timedelta(seconds=DISPATCH_TARGET_SECONDS))
+    recorded = session.execute(
         select(ReminderOccurrence.scheduled_at, ReminderOccurrence.recorded_at, Reminder.created_at)
         .join(Reminder, Reminder.id == ReminderOccurrence.reminder_id)
-        .where(ReminderOccurrence.owner_id == owner.id, ReminderOccurrence.scheduled_at >= since,
-               ReminderOccurrence.scheduled_at < now)).all()
-    down = downtime_minutes(session, since, now) if rows else set()
+        .where(ReminderOccurrence.owner_id == owner.id, ReminderOccurrence.scheduled_at >= start,
+               ReminderOccurrence.scheduled_at < cutoff)).all()
+    # The worker records every past occurrence of a reminder in one pass and then moves next_due_at
+    # forward, so an active reminder whose next_due_at is past the deadline has not been recorded.
+    pending = session.execute(
+        select(Reminder.next_due_at, Reminder.created_at)
+        .where(Reminder.owner_id == owner.id, Reminder.status == "active", Reminder.next_due_at.is_not(None),
+               Reminder.next_due_at >= start, Reminder.next_due_at < cutoff)).all()
+    items = [(due, rec, created) for due, rec, created in recorded] + [(due, None, created) for due, created in pending]
+
+    first = _first_sample(session)
+    rows = _samples(session, start, minute_of(now) + MINUTE) if first is not None else {}
+
+    def scheduler_down(due: datetime) -> bool:
+        moment, last = minute_of(due), minute_of(due + timedelta(seconds=DISPATCH_TARGET_SECONDS))
+        while moment <= last:
+            if first is not None and moment >= first and not rows.get(moment, (False, None))[0]:
+                return True
+            moment += MINUTE
+        return False
+
     result, delays = Dispatch(), []
-    for scheduled, recorded, created in rows:
-        if scheduled < created:
+    for due, rec, created in items:
+        if due < created:
             result.excluded_backdated += 1
             continue
-        delay = (recorded - scheduled).total_seconds()
-        # The target holds "while the scheduler and database are available": an occurrence due in
-        # a down minute, or caught up late after one, is reported separately rather than hidden.
-        if minute_of(scheduled) in down or (delay > DISPATCH_TARGET_SECONDS and _down_between(down, scheduled, recorded)):
+        if scheduler_down(due):
             result.excluded_downtime += 1
             continue
+        delay = ((rec or now) - due).total_seconds()
         result.counted += 1
         delays.append(delay)
-        if delay <= DISPATCH_TARGET_SECONDS:
+        if rec is not None and delay <= DISPATCH_TARGET_SECONDS:
             result.on_time += 1
         else:
-            result.late.append((scheduled, delay))
+            result.unrecorded += rec is None
+            result.late.append((due, delay, rec is not None))
     result.p95_seconds = percentile(delays, 0.95)
     result.worst_seconds = max(delays) if delays else None
     result.late.sort(key=lambda item: -item[1])
     del result.late[10:]
     return result
-
-
-def _down_between(down: set[datetime], start: datetime, end: datetime) -> bool:
-    moment = minute_of(start)
-    while moment <= end:
-        if moment in down:
-            return True
-        moment += timedelta(minutes=1)
-    return False
 
 
 # --- NFR-01: voice responsiveness ------------------------------------------------
@@ -180,26 +201,35 @@ def _down_between(down: set[datetime], start: datetime, end: datetime) -> bool:
 class Voice:
     language: str
     trials: int = 0
-    p50: float | None = None
+    no_reply: int = 0
+    p50: float | None = None        # math.inf when the share includes trials with no reply
     p95: float | None = None
     replies_ok: int = 0
+    feedback_trials: int = 0
+    feedback_p95: float | None = None
+
+
+def _seconds(text: str, what: str) -> float:
+    try:
+        value = float(text.strip().replace(",", "."))
+    except ValueError:
+        raise ValueError(f"Enter the {what} in seconds, for example 3.4.") from None
+    if not math.isfinite(value) or not 0 < value < 120:
+        raise ValueError(f"The {what} must be more than 0 and under 120 seconds.")
+    return round(value, 2)
 
 
 def add_trial(session: Session, owner: Owner, workspace_id, language: str, seconds: str, reply_ok: bool,
-              note: str) -> VoiceTrial:
+              note: str, no_reply: bool = False, feedback: str = "") -> VoiceTrial:
     if language not in ("en", "id"):
         raise ValueError("Choose English or Indonesian.")
-    try:
-        value = round(float(seconds.replace(",", ".")), 2)
-    except ValueError:
-        raise ValueError("Enter the time in seconds, for example 3.4.") from None
-    if not 0 < value < 120:
-        raise ValueError("The time must be more than 0 and under 120 seconds.")
+    value = None if no_reply else _seconds(seconds, "reply time")
+    feedback_value = _seconds(feedback, "feedback time") if feedback.strip() else None
     note = " ".join(note.split())
     if len(note) > 120:
         raise ValueError("Keep the note under 120 characters.")
     trial = VoiceTrial(owner_id=owner.id, workspace_id=workspace_id, language=language, seconds=value,
-                       reply_ok=reply_ok, note=note)
+                       feedback_seconds=feedback_value, reply_ok=reply_ok and not no_reply, note=note)
     session.add(trial)
     session.flush()
     return trial
@@ -210,20 +240,24 @@ def delete_trial(session: Session, owner: Owner, trial_id) -> bool:
                                 .returning(VoiceTrial.id)).first())
 
 
-def recent_trials(session: Session, owner: Owner, limit: int = 30) -> list[VoiceTrial]:
+def recent_trials(session: Session, owner: Owner, limit: int = 8) -> list[VoiceTrial]:
     return list(session.scalars(select(VoiceTrial).where(VoiceTrial.owner_id == owner.id)
                                 .order_by(VoiceTrial.created_at.desc()).limit(limit)))
 
 
 def voice(session: Session, owner: Owner, now: datetime, days: int) -> list[Voice]:
-    rows = session.execute(select(VoiceTrial.language, VoiceTrial.seconds, VoiceTrial.reply_ok)
+    rows = session.execute(select(VoiceTrial.language, VoiceTrial.seconds, VoiceTrial.reply_ok,
+                                  VoiceTrial.feedback_seconds)
                            .where(VoiceTrial.owner_id == owner.id,
                                   VoiceTrial.created_at >= now - timedelta(days=days))).all()
     out = []
     for language in ("en", "id"):
-        times = [s for lang, s, _ in rows if lang == language]
-        out.append(Voice(language, len(times), percentile(times, 0.5), percentile(times, 0.95),
-                         sum(1 for lang, _, ok in rows if lang == language and ok)))
+        mine = [r for r in rows if r[0] == language]
+        times = [math.inf if s is None else s for _, s, _, _ in mine]  # no reply is slower than any reply
+        feedback = [f for _, _, _, f in mine if f is not None]
+        out.append(Voice(language, len(mine), sum(1 for _, s, _, _ in mine if s is None),
+                         percentile(times, 0.5), percentile(times, 0.95), sum(1 for _, _, ok, _ in mine if ok),
+                         len(feedback), percentile(feedback, 0.95)))
     return out
 
 
@@ -234,63 +268,40 @@ def drills(session: Session, limit: int = 10) -> list[AuditEvent]:
                                 .order_by(AuditEvent.at.desc()).limit(limit)))
 
 
-def record_drill(session: Session, seconds: int, backup_age_hours: float | None, passed: bool) -> None:
+def record_drill(session: Session, seconds: int, backup_age_seconds: int | None, passed: bool,
+                 source: str = "local") -> None:
     from .services import audit
 
-    audit(session, actor="system", action=DRILL, outcome="ok" if passed else "failed", seconds=int(seconds),
-          backup_age_hours=None if backup_age_hours is None else round(backup_age_hours, 1))
+    if source not in ("local", "supplied"):
+        raise ValueError("source must be 'local' or 'supplied'")
+    if backup_age_seconds is not None and backup_age_seconds < 0:
+        backup_age_seconds = None  # a backup from the future is not evidence
+    audit(session, actor="system", action=DRILL, outcome="ok" if passed else "failed", seconds=max(int(seconds), 0),
+          backup_age_seconds=backup_age_seconds, source=source)
 
 
-# --- Plain-text report (CLI) -------------------------------------------------------
+def drill_age_hours(event: AuditEvent) -> float | None:
+    age = event.detail.get("backup_age_seconds")
+    return None if age is None else age / 3600
 
-def _pct(share: float | None) -> str:
+
+# --- Formatting --------------------------------------------------------------------
+
+def pct(share: float | None) -> str:
     return "no data" if share is None else f"{share * 100:.2f}%"
 
 
-def _secs(value: float | None) -> str:
-    return "-" if value is None else f"{value:.1f} s"
+def secs(value: float | None) -> str:
+    if value is None:
+        return "-"
+    return "no reply" if math.isinf(value) else f"{value:.1f} s"
 
 
-def report_text(session: Session, owner: Owner, days: int = 30, now: datetime | None = None) -> str:
-    from .scheduling import utcnow
-
-    now = now or utcnow()
-    lines = [f"Sanding R1 measurements, last {days} days (targets are provisional)", ""]
-    lines.append(f"NFR-01 voice, p95 <= {VOICE_TARGET_P95:.0f} s (hand-timed on the device):")
-    for v in voice(session, owner, now, days):
-        name = "English" if v.language == "en" else "Indonesian"
-        enough = "" if v.trials >= MIN_SAMPLES else f"  [need {MIN_SAMPLES - v.trials} more trials]"
-        lines.append(f"  {name}: {v.trials} trials, p50 {_secs(v.p50)}, p95 {_secs(v.p95)}, "
-                     f"correct replies {v.replies_ok}/{v.trials}{enough}")
-    d = dispatch(session, owner, now, days)
-    lines += ["", f"NFR-02 reminders recorded within {DISPATCH_TARGET_SECONDS} s, target "
-              f">= {DISPATCH_TARGET_SHARE:.0%}:",
-              f"  {d.on_time}/{d.counted} on time ({_pct(d.share)}), p95 {_secs(d.p95_seconds)}, "
-              f"worst {_secs(d.worst_seconds)}",
-              f"  not counted: {d.excluded_downtime} due during measured downtime, "
-              f"{d.excluded_backdated} backdated on creation"]
-    u = uptime(session, now, days)
-    lines += ["", f"NFR-03 availability, target {UPTIME_TARGET:.0%} monthly (worker samples and API probe):"]
-    if u.since is None:
-        lines.append("  no samples yet")
-    else:
-        lines.append(f"  {_pct(u.share)} of {u.expected} minutes since {u.since:%Y-%m-%d %H:%M} UTC; "
-                     f"{u.no_sample} min without a sample, {u.api_failed} min API failing")
-        for start, minutes in u.outages[:5]:
-            lines.append(f"  outage {start:%Y-%m-%d %H:%M} UTC, {minutes} min")
-    lines += ["", f"NFR-04 recovery, proposed RPO {RPO_HOURS} h, RTO {RTO_HOURS} h (restore drills):"]
-    events = drills(session, limit=5)
-    if not events:
-        lines.append("  no restore drill recorded yet")
-    for e in events:
-        age = e.detail.get("backup_age_hours")
-        lines.append(f"  {e.at:%Y-%m-%d %H:%M} UTC {'passed' if e.outcome == 'ok' else 'FAILED'}, "
-                     f"restore took {e.detail.get('seconds')} s, backup "
-                     f"{'age unknown' if age is None else f'{age} h old'}")
-    return "\n".join(lines)
+def hours(value: float | None) -> str:
+    return "age unknown" if value is None else f"{value:.1f} h old"
 
 
-# --- Gate summary (console) ---------------------------------------------------------
+# --- Gate summary ---------------------------------------------------------------------
 
 @dataclass
 class Gate:
@@ -301,50 +312,107 @@ class Gate:
     verdict: str
 
 
+def voice_gate(voices: list[Voice]) -> Gate:
+    measured = [v for v in voices if v.trials >= MIN_SAMPLES]
+    if any(v.p95 > VOICE_TARGET_P95 for v in measured):
+        state = "misses"
+    elif len(measured) == len(voices):
+        state = "meets"
+    else:
+        state = "pending"
+    return Gate("NFR-01", "Voice responsiveness", f"p95 ≤ {VOICE_TARGET_P95:.0f} s in each language", state,
+                " · ".join(f"{'EN' if v.language == 'en' else 'ID'} p95 {secs(v.p95)} ({v.trials} trials)"
+                           for v in voices))
+
+
+def dispatch_gate(d: Dispatch) -> Gate:
+    state = ("meets" if d.share >= DISPATCH_TARGET_SHARE else "misses") if d.counted >= MIN_SAMPLES else "pending"
+    return Gate("NFR-02", "Reminder dispatch",
+                f"≥ {DISPATCH_TARGET_SHARE:.0%} recorded within {DISPATCH_TARGET_SECONDS} s", state,
+                f"{pct(d.share)} on time ({d.on_time} of {d.counted})")
+
+
+def uptime_gate(session: Session, now: datetime) -> Gate:
+    """Graded on the trailing month only: a pass needs a full month of evidence, while a miss is
+    certain as soon as the downtime already exceeds what a month allows."""
+    month = uptime(session, now, MONTH_DAYS)
+    allowed = (1 - UPTIME_TARGET) * MONTH_DAYS * 24 * 60
+    if month.since is None:
+        return Gate("NFR-03", "Availability", f"≥ {UPTIME_TARGET:.0%} over {MONTH_DAYS} days", "pending",
+                    "No samples yet")
+    observed_days = month.expected / (24 * 60)
+    if month.down > allowed:
+        state = "misses"
+    elif month.expected >= MONTH_DAYS * 24 * 60:
+        state = "meets" if month.share >= UPTIME_TARGET else "misses"
+    else:
+        state = "pending"
+    return Gate("NFR-03", "Availability", f"≥ {UPTIME_TARGET:.0%} over {MONTH_DAYS} days", state,
+                f"{pct(month.share)} over {observed_days:.1f} of {MONTH_DAYS} days")
+
+
+def recovery_gate(last: AuditEvent | None) -> Gate:
+    target = f"RPO {RPO_HOURS} h, RTO {RTO_HOURS} h (proposed)"
+    if last is None:
+        return Gate("NFR-04", "Recovery", target, "pending", "No restore drill recorded yet")
+    age = last.detail.get("backup_age_seconds")
+    seconds = last.detail.get("seconds") or 0
+    if last.outcome != "ok" or seconds > RTO_HOURS * 3600 or (age is not None and age > RPO_HOURS * 3600):
+        state = "misses"
+    else:
+        state = "pending" if age is None else "meets"
+    source = "supplied copy" if last.detail.get("source") == "supplied" else "local copy"
+    return Gate("NFR-04", "Recovery", target, state,
+                f"Last drill {'passed' if last.outcome == 'ok' else 'failed'}: {seconds} s, "
+                f"{source}, {hours(drill_age_hours(last))}")
+
+
 def gates(session: Session, owner: Owner, now: datetime, days: int) -> dict:
     voices = voice(session, owner, now, days)
     d = dispatch(session, owner, now, days)
-    u = uptime(session, now, days)
-    last = next(iter(drills(session, limit=1)), None)
+    history = drills(session)
+    return {"gates": [voice_gate(voices), dispatch_gate(d), uptime_gate(session, now),
+                      recovery_gate(history[0] if history else None)],
+            "voice": voices, "dispatch": d, "uptime": uptime(session, now, days), "drills": history}
 
-    measured = [v for v in voices if v.trials >= MIN_SAMPLES]
-    if any(v.p95 > VOICE_TARGET_P95 for v in measured):
-        voice_state = "misses"
-    elif len(measured) == len(voices):
-        voice_state = "meets"
-    else:
-        voice_state = "pending"
-    voice_gate = Gate("NFR-01", "Voice responsiveness", f"p95 ≤ {VOICE_TARGET_P95:.0f} s in each language",
-                      voice_state, " · ".join(f"{'EN' if v.language == 'en' else 'ID'} p95 {_secs(v.p95)} "
-                                              f"({v.trials} trials)" for v in voices))
 
-    if d.counted >= MIN_SAMPLES:
-        dispatch_state = "meets" if d.share >= DISPATCH_TARGET_SHARE else "misses"
-    else:
-        dispatch_state = "pending"
-    dispatch_gate = Gate("NFR-02", "Reminder dispatch",
-                         f"≥ {DISPATCH_TARGET_SHARE:.0%} recorded within {DISPATCH_TARGET_SECONDS} s", dispatch_state,
-                         f"{_pct(d.share)} on time ({d.on_time} of {d.counted})")
+# --- Plain-text report (CLI) -------------------------------------------------------
 
-    if u.expected >= 24 * 60:
-        uptime_state = "meets" if u.share >= UPTIME_TARGET else "misses"
-    else:
-        uptime_state = "pending"
-    uptime_gate = Gate("NFR-03", "Availability", f"≥ {UPTIME_TARGET:.0%} monthly", uptime_state,
-                       f"{_pct(u.share)} of {u.expected} minutes" if u.since else "No samples yet")
+def report_text(session: Session, owner: Owner, days: int = 30, now: datetime | None = None) -> str:
+    from .scheduling import utcnow
 
-    if last is None:
-        recovery_state, recovery_text = "pending", "No restore drill recorded yet"
+    now = now or utcnow()
+    summary = gates(session, owner, now, days)
+    states = {"meets": "MEETS", "misses": "MISSES", "pending": "NOT ENOUGH DATA"}
+    lines = [f"Sanding R1 measurements, last {days} days (targets are provisional)", ""]
+    for gate in summary["gates"]:
+        lines.append(f"{gate.code} {gate.name} [{states[gate.state]}] target {gate.target}: {gate.verdict}")
+    lines += ["", "Voice (hand-timed on the device):"]
+    for v in summary["voice"]:
+        lines.append(f"  {'English' if v.language == 'en' else 'Indonesian'}: {v.trials} trials "
+                     f"({v.no_reply} without reply), p50 {secs(v.p50)}, p95 {secs(v.p95)}, "
+                     f"correct {v.replies_ok}/{v.trials}; activation feedback p95 {secs(v.feedback_p95)} "
+                     f"({v.feedback_trials} timed)")
+    d = summary["dispatch"]
+    lines += ["", "Reminder dispatch:",
+              f"  {d.on_time}/{d.counted} on time, {d.unrecorded} still unrecorded, p95 {secs(d.p95_seconds)}, "
+              f"worst {secs(d.worst_seconds)}",
+              f"  not counted: {d.excluded_downtime} with the scheduler down, {d.excluded_backdated} created overdue"]
+    u = summary["uptime"]
+    lines += ["", "Availability (minute resolution):"]
+    if u.since is None:
+        lines.append("  no samples yet")
     else:
-        age = last.detail.get("backup_age_hours")
-        seconds = last.detail.get("seconds") or 0
-        if last.outcome != "ok" or seconds > RTO_HOURS * 3600 or (age is not None and age > RPO_HOURS):
-            recovery_state = "misses"
-        else:
-            recovery_state = "pending" if age is None else "meets"
-        recovery_text = (f"Last drill {'passed' if last.outcome == 'ok' else 'failed'}: restore {seconds} s, "
-                         f"backup {'age unknown' if age is None else f'{age} h old'}")
-    recovery_gate = Gate("NFR-04", "Recovery", f"RPO {RPO_HOURS} h, RTO {RTO_HOURS} h (proposed)",
-                         recovery_state, recovery_text)
-    return {"gates": [voice_gate, dispatch_gate, uptime_gate, recovery_gate], "voice": voices, "dispatch": d,
-            "uptime": u, "drills": drills(session)}
+        lines.append(f"  {pct(u.share)} of {u.expected} minutes since {u.since:%Y-%m-%d %H:%M} UTC: "
+                     f"{u.scheduler_down} scheduler down, {u.api_failed} API failing, "
+                     f"{u.api_unchecked} API not checked")
+        for start, minutes in u.outages[:5]:
+            lines.append(f"  down {start:%Y-%m-%d %H:%M} UTC for {minutes} min")
+    lines += ["", "Restore drills:"]
+    if not summary["drills"]:
+        lines.append("  none recorded yet")
+    for e in summary["drills"][:5]:
+        lines.append(f"  {e.at:%Y-%m-%d %H:%M} UTC {'passed' if e.outcome == 'ok' else 'FAILED'}, "
+                     f"{e.detail.get('seconds')} s, {e.detail.get('source', 'local')} copy, "
+                     f"{hours(drill_age_hours(e))}")
+    return "\n".join(lines)

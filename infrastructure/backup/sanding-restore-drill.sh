@@ -8,20 +8,27 @@
 set -euo pipefail
 SANDING_APP_DIR=${SANDING_APP_DIR:-/opt/sanding/app}
 started=$(date +%s)
-backup_age=""
-drilling=0  # a usage error is not a failed drill
+ended=""
+backup_age=""     # seconds, only from a valid UTC stamp in the file name that is not in the future
+source=local      # local: from the VPS backup folder; supplied: a copy brought in, e.g. from offsite
+drilling=0        # a usage error is not a failed drill
 name="sanding-restore-drill-$$"
 record() {
-  local args=(--seconds "$(( $(date +%s) - started ))")
-  [ -n "$backup_age" ] && args+=(--backup-age-hours "$backup_age")
+  local args=(--seconds "$(( ${ended:-$(date +%s)} - started ))" --source "$source")
+  [ -n "$backup_age" ] && args+=(--backup-age-seconds "$backup_age")
   [ "$1" = failed ] && args+=(--failed)
-  docker compose --project-directory "$SANDING_APP_DIR" exec -T api python -m sanding.cli record-drill "${args[@]}" \
-    > /dev/null 2>&1 || echo "WARNING: could not record the drill result in Sanding" >&2
+  if ! docker compose --project-directory "$SANDING_APP_DIR" exec -T api python -m sanding.cli record-drill \
+      "${args[@]}" > /dev/null 2>&1; then
+    echo "ERROR: the drill result was not recorded in Sanding. When the api is up, record it with:" >&2
+    echo "  docker compose --project-directory $SANDING_APP_DIR exec -T api python -m sanding.cli record-drill ${args[*]}" >&2
+    return 1
+  fi
 }
 cleanup() {
   status=$?
+  ended=${ended:-$(date +%s)}   # the drill's time, not the cleanup's
   docker rm -f "$name" > /dev/null 2>&1 || true
-  [ "$status" -eq 0 ] || [ "$drilling" -eq 0 ] || record failed
+  if [ "$status" -ne 0 ] && [ "$drilling" -eq 1 ]; then record failed || true; fi
 }
 trap cleanup EXIT
 
@@ -29,10 +36,13 @@ identity=${1:?usage: sanding-restore-drill.sh IDENTITY_FILE [BACKUP.dump.age]}
 drilling=1
 BACKUP_DIR=${BACKUP_DIR:-/var/backups/sanding}
 dump=${2:-$(ls -1t "$BACKUP_DIR"/sanding-*.dump.age | head -1)}
-# Backup age from the UTC stamp in the file name (sanding-YYYYmmddTHHMMSSZ.dump.age), else its mtime.
-stamp=$(basename "$dump" | sed -n 's/^sanding-\([0-9]\{8\}\)T\([0-9]\{2\}\)\([0-9]\{2\}\)\([0-9]\{2\}\).*Z\.dump\.age$/\1 \2:\3:\4/p')
-taken=$( { [ -n "$stamp" ] && date -u -d "$stamp" +%s; } 2>/dev/null || stat -c %Y "$dump")
-backup_age=$(awk -v a="$started" -v b="$taken" 'BEGIN { printf "%.1f", (a - b) / 3600 }')
+[ "$(dirname "$(realpath "$dump")")" = "$(realpath "$BACKUP_DIR" 2>/dev/null)" ] || source=supplied
+stamp=$(basename "$dump" | sed -n 's/^sanding-\([0-9]\{8\}\)T\([0-9]\{2\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)[0-9]*Z\.dump\.age$/\1 \2:\3:\4/p')
+if [ -n "$stamp" ] && taken=$(date -u -d "$stamp" +%s 2>/dev/null) && [ "$taken" -le "$started" ]; then
+  backup_age=$(( started - taken ))
+else
+  echo "WARNING: no valid UTC time in the backup's file name; its age is recorded as unknown" >&2
+fi
 # Compare against the recorded hash of this exact file, wherever it was downloaded to.
 expected=$(cut -d' ' -f1 "$dump.sha256")
 actual=$(sha256sum "$dump" | cut -d' ' -f1)
@@ -51,5 +61,8 @@ docker exec "$name" psql -h 127.0.0.1 -U sanding -d sanding -At -c \
   "select 'owners', count(*)::text from owners union all select 'companion_profiles', count(*)::text from companion_profiles
    union all select 'reminders', count(*)::text from reminders union all select 'occurrences', count(*)::text from reminder_occurrences
    union all select 'audit_events', count(*)::text from audit_events union all select 'alembic', version_num from alembic_version"
-record passed
-echo "restore drill passed in $(( $(date +%s) - started )) s: $dump (backup ${backup_age} h old)"
+ended=$(date +%s)
+drilling=0   # the drill passed: a recording problem below must not be recorded as a failed drill
+age_text=$( [ -n "$backup_age" ] && awk -v s="$backup_age" 'BEGIN { printf "%.1f h old", s / 3600 }' || echo "age unknown")
+echo "restore drill passed in $(( ended - started )) s: $dump (backup $age_text, $source copy)"
+record passed || exit 3

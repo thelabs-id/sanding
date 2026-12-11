@@ -587,17 +587,18 @@ def measurements_page(request: Request, days: int = 30, owner=Depends(current_ow
     days = days if days in (7, 30) else 30
     now = utcnow()
     return page(request, "measurements.html", owner=owner, days=days, now=now,
-                trials=measures.recent_trials(session, owner, limit=8), m=measures,
+                trials=measures.recent_trials(session, owner), m=measures,
                 **measures.gates(session, owner, now, days))
 
 
 @app.post("/measurements/voice")
-def voice_trial_add(request: Request, language: str = Form(""), seconds: str = Form(""), reply_ok: str = Form(""),
-                    note: str = Form(""), csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db)):
+def voice_trial_add(request: Request, language: str = Form(""), seconds: str = Form(""), no_reply: str = Form(""),
+                    reply_ok: str = Form(""), feedback: str = Form(""), note: str = Form(""), csrf: str = Form(""),
+                    owner=Depends(current_owner), session=Depends(db)):
     check_csrf(request, csrf)
     try:
         measures.add_trial(session, owner, services.personal_workspace(session, owner).id, language, seconds,
-                           reply_ok == "on", note)
+                           reply_ok == "on", note, no_reply=no_reply == "on", feedback=feedback)
     except ValueError as error:
         session.rollback()
         flash(request, str(error), "error")

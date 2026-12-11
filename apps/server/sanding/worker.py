@@ -29,11 +29,10 @@ def beat(session, name: str, **info) -> None:
                     .on_conflict_do_update(index_elements=["name"], set_={"beat_at": now, "info": info}))
 
 
-def probe_api() -> bool | None:
-    """NFR-03: is the API answering? None when no probe URL is configured (e.g. in tests)."""
-    url = os.getenv("SANDING_API_PROBE_URL", "")
-    if not url:
-        return None
+PROBE_INTERVAL = 20  # seconds between API probes (NFR-03); at least two per minute
+
+
+def probe_api(url: str) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=5) as response:  # noqa: S310 (fixed internal URL from config)
             return response.status == 200
@@ -41,16 +40,35 @@ def probe_api() -> bool | None:
         return False
 
 
+def probe_loop(url: str) -> None:
+    """Probe the API in its own thread, one probe at a time, so a slow or hanging API never delays
+    reminder scheduling. Each result is recorded in the minute the probe started; a probe that
+    never returns leaves later minutes unchecked, which count as down."""
+    while not stop.is_set():
+        started = utcnow()
+        ok = probe_api(url)
+        try:
+            with session_scope() as session:
+                measures.mark_api(session, started, ok)
+        except Exception:
+            log.exception("could not record the API probe")
+        stop.wait(PROBE_INTERVAL)
+
+
 def tick() -> tuple[int, int]:
-    api_ok = probe_api()  # outside the transaction: no row lock is held while waiting on the network
     with session_scope() as session:
         recorded = record_due(session)
         expired = expire_stale(session)
-        now = utcnow()
-        measures.record_minute(session, now, api_ok)
-        if now.minute == 0:  # a few cheap indexed deletes an hour
-            measures.prune_minutes(session, now)
         beat(session, "worker", host=socket.gethostname(), recorded=recorded, expired=expired)
+    # Runtime evidence in its own transaction: a measurement problem never rolls back scheduling.
+    try:
+        with session_scope() as session:
+            now = utcnow()
+            measures.mark_scheduler(session, now)
+            if now.minute == 0:  # a few cheap indexed deletes an hour
+                measures.prune_minutes(session, now)
+    except Exception:
+        log.exception("could not record the uptime sample")
     return recorded, expired
 
 
@@ -60,6 +78,11 @@ def main() -> None:
         signal.signal(sig, lambda *_: stop.set())
     interval = settings().worker_interval
     log.info("worker started, interval %.0fs", interval)
+    url = os.getenv("SANDING_API_PROBE_URL", "")
+    if url:
+        threading.Thread(target=probe_loop, args=(url,), name="api-probe", daemon=True).start()
+    else:
+        log.warning("SANDING_API_PROBE_URL is not set: availability minutes will read 'API not checked'")
     failures = 0
     while not stop.is_set():
         try:

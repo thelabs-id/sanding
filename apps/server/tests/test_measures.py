@@ -1,25 +1,32 @@
+import logging
+import math
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from sanding import measures, services, worker
-from sanding.models import Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
+from sanding.models import AuditEvent, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
+from sanding.web.app import QuietHealthProbes
 
 from .conftest import make_owner
 from .test_web import client, csrf_of, login  # noqa: F401 (client is a fixture)
 
 NOW = datetime(2026, 12, 11, 12, 0, 30, tzinfo=UTC)
+MIN = timedelta(minutes=1)
 
 
 def minutes(start, count):
-    return [start + timedelta(minutes=i) for i in range(count)]
+    return [start + i * MIN for i in range(count)]
 
 
-def sample(session, moments, api_ok=True):
-    for moment in moments:
-        measures.record_minute(session, moment, api_ok)
+def healthy(session, moments, api_ok=True):
+    """Minutes in which the scheduler ran (and the API probe gave api_ok); merges with existing rows."""
+    rows = [{"minute": measures.minute_of(m), "scheduler_ok": True, "api_ok": api_ok} for m in moments]
+    stmt = pg_insert(UptimeMinute)
+    session.execute(stmt.on_conflict_do_update(index_elements=["minute"], set_={"scheduler_ok": True}), rows)
     session.commit()
 
 
@@ -29,28 +36,38 @@ def test_percentile_is_nearest_rank():
     values = [float(v) for v in range(1, 21)]  # 1..20
     assert measures.percentile(values, 0.95) == 19.0
     assert measures.percentile(values, 0.5) == 10.0
+    assert measures.percentile(values[:19] + [math.inf], 0.95) == 19.0
+    assert measures.percentile(values[:18] + [math.inf, math.inf], 0.95) == math.inf
 
 
-@pytest.mark.parametrize(("first", "second", "result"), [
-    (True, False, False), (False, True, False), (None, True, True), (True, None, True), (None, None, None)])
+@pytest.mark.parametrize(("first", "second", "result"), [(True, False, False), (False, True, False), (True, True, True)])
 def test_a_failed_probe_marks_its_minute_failed(session, first, second, result):
-    measures.record_minute(session, NOW, first)
-    measures.record_minute(session, NOW + timedelta(seconds=20), second)
+    measures.mark_api(session, NOW, first)
+    measures.mark_api(session, NOW + timedelta(seconds=20), second)
     session.commit()
+    row = session.scalar(select(UptimeMinute))
+    assert row.api_ok is result and row.scheduler_ok is False  # a probe alone is not scheduler evidence
+    measures.mark_scheduler(session, NOW)
+    session.commit()
+    session.expire_all()
+    assert session.scalar(select(UptimeMinute.scheduler_ok)) is True
     assert session.scalar(select(UptimeMinute.api_ok)) is result
 
 
-def test_uptime_counts_missing_and_failed_minutes_since_measuring_began(session):
-    start = NOW.replace(second=0) - timedelta(minutes=10)
-    sample(session, minutes(start, 3))                                   # up
-    sample(session, minutes(start + timedelta(minutes=5), 2), api_ok=False)  # API failing
-    sample(session, minutes(start + timedelta(minutes=7), 4))            # up, includes the current minute
+def test_uptime_classifies_every_minute_since_measuring_began(session):
+    start = NOW.replace(second=0) - 10 * MIN
+    healthy(session, minutes(start, 3))                                   # up
+    for moment in minutes(start + 5 * MIN, 2):                            # API failing
+        measures.mark_scheduler(session, moment)
+        measures.mark_api(session, moment, False)
+    healthy(session, minutes(start + 7 * MIN, 1), api_ok=None)            # API not checked
+    healthy(session, minutes(start + 8 * MIN, 3))                         # up, includes the current minute
     u = measures.uptime(session, NOW, days=30)
     assert u.since == start                       # nothing before the first sample counts as down
     assert u.expected == 10                       # the current minute is still in progress
-    assert (u.up, u.no_sample, u.api_failed) == (6, 2, 2)
-    assert u.share == pytest.approx(0.6)
-    assert u.outages == [(start + timedelta(minutes=3), 4)]
+    assert (u.up, u.scheduler_down, u.api_failed, u.api_unchecked) == (5, 2, 2, 1)
+    assert u.share == pytest.approx(0.5)
+    assert u.outages == [(start + 3 * MIN, 5)]
 
 
 def test_uptime_without_samples_reports_nothing(session):
@@ -58,10 +75,35 @@ def test_uptime_without_samples_reports_nothing(session):
     assert u.since is None and u.share is None
 
 
-def add_reminder(session, owner, created_at):
+def test_monthly_availability_needs_a_month_but_fails_early(session):
+    now = NOW
+    start = now.replace(second=0) - timedelta(days=2)
+    healthy(session, minutes(start, 2 * 24 * 60 + 1))
+    assert measures.uptime_gate(session, now).state == "pending"          # two clean days are not a month
+    session.execute(UptimeMinute.__table__.delete().where(UptimeMinute.minute >= start + timedelta(hours=10),
+                                                         UptimeMinute.minute < start + timedelta(hours=18)))
+    session.commit()
+    gate = measures.uptime_gate(session, now)
+    assert gate.state == "misses"                 # 480 min down already exceeds 1% of a month (432)
+    assert measures.uptime(session, now, 7).share < 1
+
+
+def test_monthly_availability_ignores_the_selected_window(session):
+    now = NOW
+    start = now.replace(second=0) - timedelta(days=31)
+    healthy(session, minutes(start, 31 * 24 * 60 + 1))
+    assert measures.uptime_gate(session, now).state == "meets"
+    session.execute(UptimeMinute.__table__.delete().where(UptimeMinute.minute >= now - timedelta(days=20),
+                                                         UptimeMinute.minute < now - timedelta(days=20) + 500 * MIN))
+    session.commit()
+    assert measures.uptime(session, now, 7).share == 1                  # the last week was clean ...
+    assert measures.gates(session, make_owner(session), now, 7)["gates"][2].state == "misses"  # ... the month was not
+
+
+def add_reminder(session, owner, created_at, next_due_at=None, status="active"):
     reminder = Reminder(owner_id=owner.id, workspace_id=services.personal_workspace(session, owner).id,
                         title="Stretch", timezone="UTC", first_due_at=created_at, recurrence="daily",
-                        next_due_at=None, status="active", created_at=created_at)
+                        next_due_at=next_due_at, status=status, created_at=created_at)
     session.add(reminder)
     session.flush()
     return reminder
@@ -74,32 +116,62 @@ def occur(session, reminder, scheduled, delay_seconds):
                                    expires_at=scheduled + timedelta(hours=1)))
 
 
-def test_dispatch_counts_only_occurrences_due_while_the_server_was_up(session):
+def test_dispatch_uses_scheduler_evidence_within_each_deadline(session):
     owner = make_owner(session)
     base = NOW.replace(second=0) - timedelta(hours=2)
-    sample(session, minutes(base, 60))                        # up for an hour, then down ...
-    sample(session, minutes(base + timedelta(minutes=90), 31))  # ... for 30 minutes, then up again
+    healthy(session, minutes(base, 60))                        # scheduler up for an hour, then down ...
+    healthy(session, minutes(base + 90 * MIN, 31))             # ... for 30 minutes, then up again
+    for moment in minutes(base + 40 * MIN, 2):                 # the API failed here, the scheduler did not
+        measures.mark_api(session, moment, False)
+    session.commit()
     reminder = add_reminder(session, owner, created_at=base)
-    occur(session, reminder, base + timedelta(minutes=5), 10)      # on time
-    occur(session, reminder, base + timedelta(minutes=10), 15)     # on time
-    occur(session, reminder, base + timedelta(minutes=20), 75)     # late while up: counted against the target
-    occur(session, reminder, base + timedelta(minutes=70), 1300)   # due while down: reported separately
-    occur(session, reminder, base + timedelta(minutes=59), 1900)   # due just before the outage, caught up after it
-    backdated = add_reminder(session, owner, created_at=base + timedelta(minutes=30))
-    occur(session, backdated, base + timedelta(minutes=25), 300)   # created already overdue
+    occur(session, reminder, base + 5 * MIN, 10)               # on time
+    occur(session, reminder, base + 10 * MIN, 15)              # on time
+    occur(session, reminder, base + 20 * MIN, 75)              # late while the scheduler was up: a miss
+    occur(session, reminder, base + 40 * MIN + timedelta(seconds=5), 90)  # API down only: still a miss
+    occur(session, reminder, base + 30 * MIN, 3000)           # missed while up; a later outage does not excuse it
+    occur(session, reminder, base + 70 * MIN, 1300)            # due while the scheduler was down: excluded
+    occur(session, reminder, base + 59 * MIN + timedelta(seconds=30), 1900)  # deadline ran into the outage: excluded
+    backdated = add_reminder(session, owner, created_at=base + 30 * MIN)
+    occur(session, backdated, base + 25 * MIN, 300)            # created already overdue
     session.commit()
 
     d = measures.dispatch(session, owner, NOW, days=7)
-    assert (d.counted, d.on_time) == (3, 2)
+    assert (d.counted, d.on_time, d.unrecorded) == (5, 2, 0)
     assert (d.excluded_downtime, d.excluded_backdated) == (2, 1)
-    assert d.worst_seconds == 75 and d.late == [(base + timedelta(minutes=20), 75)]
+    assert [seconds for _, seconds, _ in d.late] == [3000, 90, 75]
+
+
+def test_dispatch_counts_overdue_unrecorded_reminders_as_misses(session):
+    owner = make_owner(session)
+    healthy(session, minutes(NOW.replace(second=0) - 30 * MIN, 31))
+    add_reminder(session, owner, created_at=NOW - timedelta(hours=1), next_due_at=NOW - 10 * MIN)  # stuck
+    add_reminder(session, owner, created_at=NOW - timedelta(hours=1), next_due_at=NOW - timedelta(seconds=20))
+    add_reminder(session, owner, created_at=NOW - timedelta(hours=1), next_due_at=NOW - 5 * MIN, status="cancelled")
+    session.commit()
+    d = measures.dispatch(session, owner, NOW, days=7)
+    assert (d.counted, d.on_time, d.unrecorded) == (1, 0, 1)   # the one inside its deadline is not judged yet
+    assert d.late[0][2] is False and d.late[0][1] == pytest.approx(600)
+
+
+def test_dispatch_window_uses_whole_minutes(session):
+    owner = make_owner(session)
+    start = NOW.replace(second=0) - timedelta(days=7)
+    healthy(session, [start])                                   # the window's first minute was healthy
+    reminder = add_reminder(session, owner, created_at=start - timedelta(hours=1))
+    occur(session, reminder, start + timedelta(seconds=10), 5)
+    occur(session, reminder, NOW.replace(second=0) + timedelta(seconds=5), 1)  # the minute in progress: deferred
+    healthy(session, minutes(start + MIN, 2))
+    session.commit()
+    d = measures.dispatch(session, owner, NOW, days=7)
+    assert (d.counted, d.on_time, d.excluded_downtime) == (1, 1, 0)
 
 
 def test_dispatch_belongs_to_the_owner(session):
     owner = make_owner(session)
     other = make_owner(session, username="other")
-    sample(session, minutes(NOW.replace(second=0) - timedelta(minutes=30), 31))
-    occur(session, add_reminder(session, other, NOW - timedelta(hours=1)), NOW - timedelta(minutes=10), 5)
+    healthy(session, minutes(NOW.replace(second=0) - 30 * MIN, 31))
+    occur(session, add_reminder(session, other, NOW - timedelta(hours=1)), NOW - 10 * MIN, 5)
     session.commit()
     assert measures.dispatch(session, owner, NOW, days=7).counted == 0
     assert measures.dispatch(session, other, NOW, days=7).counted == 1
@@ -108,20 +180,38 @@ def test_dispatch_belongs_to_the_owner(session):
 def test_voice_trials_validate_and_summarise(session):
     owner = make_owner(session)
     ws = services.personal_workspace(session, owner).id
-    for bad, message in [(("fr", "3"), "English or Indonesian"), (("en", "soon"), "seconds"),
-                         (("en", "0"), "more than 0"), (("en", "120"), "under 120")]:
+    for language, seconds, message in [("fr", "3", "English or Indonesian"), ("en", "soon", "reply time in seconds"),
+                                       ("en", "0", "more than 0"), ("en", "120", "under 120"),
+                                       ("en", "nan", "more than 0"), ("en", "inf", "more than 0"),
+                                       ("en", "", "reply time in seconds")]:
         with pytest.raises(ValueError, match=message):
-            measures.add_trial(session, owner, ws, *bad, True, "")
+            measures.add_trial(session, owner, ws, language, seconds, True, "")
+    with pytest.raises(ValueError, match="feedback time"):
+        measures.add_trial(session, owner, ws, "en", "3", True, "", feedback="-1")
     with pytest.raises(ValueError, match="120 characters"):
         measures.add_trial(session, owner, ws, "en", "3", True, "x" * 121)
-    trial = measures.add_trial(session, owner, ws, "id", "4,25", False, "  cuaca   hari ini ")
-    assert (trial.seconds, trial.note) == (4.25, "cuaca hari ini")
+    trial = measures.add_trial(session, owner, ws, "id", "4,25", True, "  cuaca   hari ini ", feedback="0.8")
+    assert (trial.seconds, trial.feedback_seconds, trial.note) == (4.25, 0.8, "cuaca hari ini")
+    silent = measures.add_trial(session, owner, ws, "id", "", True, "", no_reply=True)
+    assert (silent.seconds, silent.reply_ok) == (None, False)   # no reply is never a correct reply
     for value in range(1, 21):
         measures.add_trial(session, owner, ws, "en", str(value), True, "")
     session.commit()
     en, id_ = measures.voice(session, owner, datetime.now(UTC), days=7)
-    assert (en.trials, en.p50, en.p95, en.replies_ok) == (20, 10.0, 19.0, 20)
-    assert (id_.trials, id_.p95, id_.replies_ok) == (1, 4.25, 0)
+    assert (en.trials, en.p50, en.p95, en.replies_ok, en.no_reply) == (20, 10.0, 19.0, 20, 0)
+    assert (id_.trials, id_.no_reply, id_.p95, id_.replies_ok) == (2, 1, math.inf, 1)
+    assert (id_.feedback_trials, id_.feedback_p95) == (1, 0.8)
+
+
+def test_voice_gate_counts_no_reply_as_a_miss(session):
+    owner = make_owner(session)
+    ws = services.personal_workspace(session, owner).id
+    for i in range(20):
+        measures.add_trial(session, owner, ws, "en", "2", True, "", no_reply=i < 2)   # 10% without a reply
+        measures.add_trial(session, owner, ws, "id", "3", True, "")
+    session.commit()
+    gate = measures.gates(session, owner, datetime.now(UTC), 30)["gates"][0]
+    assert gate.state == "misses" and "EN p95 no reply" in gate.verdict
 
 
 def test_gates_report_pending_until_there_is_enough_data(session):
@@ -130,34 +220,57 @@ def test_gates_report_pending_until_there_is_enough_data(session):
     assert states == {"NFR-01": "pending", "NFR-02": "pending", "NFR-03": "pending", "NFR-04": "pending"}
 
 
-def test_gates_grade_voice_and_recovery(session):
-    owner = make_owner(session)
-    ws = services.personal_workspace(session, owner).id
-    for _ in range(20):
-        measures.add_trial(session, owner, ws, "en", "3", True, "")
-        measures.add_trial(session, owner, ws, "id", "6", True, "")
-    measures.record_drill(session, 900, 10.0, True)
+@pytest.mark.parametrize(("seconds", "age", "passed", "state"), [
+    (900, 10 * 3600, True, "meets"),
+    (900, 24 * 3600 + 120, True, "misses"),     # two minutes past the RPO is a miss, not "24.0 h"
+    (900, None, True, "pending"),               # age unknown: not evidence either way
+    (5 * 3600, 3600, True, "misses"),           # slower than the RTO
+    (60, 3600, False, "misses"),
+])
+def test_recovery_gate(session, seconds, age, passed, state):
+    measures.record_drill(session, seconds, age, passed, "supplied")
     session.commit()
-    states = {g.code: g.state for g in measures.gates(session, owner, datetime.now(UTC), 30)["gates"]}
-    assert states["NFR-01"] == "misses"   # Indonesian p95 is 6 s
-    assert states["NFR-04"] == "meets"
-    measures.record_drill(session, 900, 30.0, True)   # backup older than the 24 h RPO
-    session.commit()
-    assert {g.code: g.state for g in measures.gates(session, owner, datetime.now(UTC), 30)["gates"]}["NFR-04"] == "misses"
-    measures.record_drill(session, 900, None, True)   # age unknown: not evidence either way
-    session.commit()
-    assert {g.code: g.state for g in measures.gates(session, owner, datetime.now(UTC), 30)["gates"]}["NFR-04"] == "pending"
+    gate = measures.recovery_gate(measures.drills(session)[0])
+    assert gate.state == state and "supplied copy" in gate.verdict
 
 
-def test_worker_tick_records_the_current_minute(session, monkeypatch):
-    monkeypatch.delenv("SANDING_API_PROBE_URL", raising=False)
+def test_record_drill_rejects_future_backups_and_unknown_sources(session):
+    measures.record_drill(session, 30, -600, True)
+    session.commit()
+    assert session.scalar(select(AuditEvent)).detail == {"seconds": 30, "backup_age_seconds": None, "source": "local"}
+    with pytest.raises(ValueError):
+        measures.record_drill(session, 30, 60, True, "offsite?")
+
+
+def test_worker_tick_never_waits_on_the_api(session, monkeypatch):
+    def no_network(*_args, **_kwargs):
+        raise AssertionError("the scheduler tick must not touch the network")
+
+    monkeypatch.setattr(worker.urllib.request, "urlopen", no_network)
+    monkeypatch.setenv("SANDING_API_PROBE_URL", "http://127.0.0.1:9/readyz")
     worker.tick()
-    assert session.scalar(select(UptimeMinute.api_ok).limit(1)) is None
-    assert session.scalar(select(UptimeMinute.minute).limit(1)) is not None
-    monkeypatch.setenv("SANDING_API_PROBE_URL", "http://127.0.0.1:9/readyz")  # nothing listens: the probe fails
-    worker.tick()
-    session.expire_all()
-    assert session.scalar(select(UptimeMinute.api_ok).order_by(UptimeMinute.minute.desc()).limit(1)) is False
+    row = session.scalar(select(UptimeMinute))
+    assert row.scheduler_ok is True and row.api_ok is None
+
+
+def test_probe_loop_records_failures_in_the_minute_it_started(session, monkeypatch):
+    calls = []
+
+    def probe(url):
+        calls.append(url)
+        worker.stop.set()       # run once
+        return False
+
+    monkeypatch.setattr(worker, "probe_api", probe)
+    worker.stop.clear()
+    try:
+        worker.probe_loop("http://api:8000/readyz")
+    finally:
+        worker.stop.clear()
+    assert calls == ["http://api:8000/readyz"]
+    row = session.scalar(select(UptimeMinute))
+    assert row.api_ok is False and row.scheduler_ok is False
+    assert worker.probe_api("http://127.0.0.1:9/readyz") is False   # nothing listens there
 
 
 def test_report_text_covers_every_target(session):
@@ -165,7 +278,7 @@ def test_report_text_covers_every_target(session):
     text = measures.report_text(session, owner, days=30)
     for code in ("NFR-01", "NFR-02", "NFR-03", "NFR-04"):
         assert code in text
-    assert "no restore drill recorded yet" in text
+    assert "NOT ENOUGH DATA" in text and "none recorded yet" in text
 
 
 def test_measurements_page_logs_and_removes_trials(client, session):
@@ -178,33 +291,37 @@ def test_measurements_page_logs_and_removes_trials(client, session):
     assert page.status_code == 200 and "Log a voice trial" in page.text and "NFR-04" in page.text
     token = csrf_of(page)
     r = client.post("/measurements/voice", data={"language": "en", "seconds": "3.2", "reply_ok": "on",
-                                                 "note": "weather", "csrf": token}, follow_redirects=False)
+                                                 "feedback": "0.9", "note": "weather", "csrf": token},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    r = client.post("/measurements/voice", data={"language": "id", "no_reply": "on", "reply_ok": "on", "csrf": token},
+                    follow_redirects=False)
     assert r.status_code == 303
     r = client.post("/measurements/voice", data={"language": "en", "seconds": "-1", "csrf": token})
     assert "more than 0" in r.text
     assert client.post("/measurements/voice", data={"language": "en", "seconds": "3", "csrf": "bad"}).status_code == 403
-    mine = session.scalars(select(VoiceTrial).where(VoiceTrial.owner_id == owner.id)).all()
-    assert [(t.seconds, t.reply_ok, t.note) for t in mine] == [(3.2, True, "weather")]
+    mine = session.scalars(select(VoiceTrial).where(VoiceTrial.owner_id == owner.id)
+                           .order_by(VoiceTrial.created_at)).all()
+    assert [(t.language, t.seconds, t.feedback_seconds, t.reply_ok) for t in mine] == [
+        ("en", 3.2, 0.9, True), ("id", None, None, False)]
+    assert "no reply" in client.get("/measurements").text
     assert client.post(f"/measurements/voice/{foreign.id}/delete", data={"csrf": token}).status_code == 404
     assert client.post("/measurements/voice/not-a-uuid/delete", data={"csrf": token}).status_code == 404
-    assert client.post(f"/measurements/voice/{mine[0].id}/delete", data={"csrf": token},
-                       follow_redirects=False).status_code == 303
+    for trial in mine:
+        assert client.post(f"/measurements/voice/{trial.id}/delete", data={"csrf": token},
+                           follow_redirects=False).status_code == 303
     session.expire_all()
     assert [t.id for t in session.scalars(select(VoiceTrial))] == [foreign.id]
     assert client.get("/measurements?days=7").status_code == 200
 
 
 def test_successful_health_probes_stay_out_of_the_access_log():
-    import logging
-
-    from sanding.web.app import QuietHealthProbes
-
     def record(path, status):
         return logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
                                  ("10.0.0.2:5000", "GET", path, "1.1", status), None)
 
     quiet = QuietHealthProbes()
     assert not quiet.filter(record("/readyz", 200)) and not quiet.filter(record("/healthz", 200))
+    assert not quiet.filter(record("/readyz?x=1", 200))
     assert quiet.filter(record("/readyz", 503))        # a failing probe is still logged
     assert quiet.filter(record("/memory", 200))
-    assert quiet.filter(record("/readyz?x=1", 200)) is False

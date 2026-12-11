@@ -215,34 +215,44 @@ class Heartbeat(Base):
 
 
 class UptimeMinute(Base):
-    """One row per minute in which the worker ran (NFR-03).
+    """One row per minute of runtime evidence (NFR-03).
 
-    A minute with no row is a minute in which the worker, the database or the
-    whole VPS was down. api_ok is the worker's probe of the API's /readyz (None
-    when no probe is configured). Public reachability (Caddy, DNS, TLS) is not
-    covered and needs an external monitor.
+    scheduler_ok: the worker's scheduler tick ran in this minute. A minute with no row, or
+    without a tick, is a minute in which the worker, the database or the whole VPS was down.
+    api_ok: the worker's separate probe of the API's /readyz started in this minute and passed
+    (True) or failed (False); None when no probe ran. Public reachability (Caddy, DNS, TLS) is
+    not covered and needs an external monitor.
     """
 
     __tablename__ = "uptime_minutes"
 
     minute: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    scheduler_ok: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     api_ok: Mapped[bool | None] = mapped_column(Boolean)
 
 
 class VoiceTrial(Base):
-    """A hand-timed voice turn on the real device (NFR-01). No transcript is stored."""
+    """A hand-timed voice turn on the real device (NFR-01). No transcript is stored.
+
+    seconds: end of utterance to the first substantive audible reply; None when no reply came.
+    feedback_seconds: activation to the device's local feedback (listening cue), when timed.
+    """
 
     __tablename__ = "voice_trials"
     __table_args__ = (
         CheckConstraint("language in ('en', 'id')", name="language_known"),
-        CheckConstraint("seconds > 0 and seconds < 120", name="seconds_range"),
+        CheckConstraint("seconds is null or (seconds > 0 and seconds < 120)", name="seconds_range"),
+        CheckConstraint("feedback_seconds is null or (feedback_seconds > 0 and feedback_seconds < 120)",
+                        name="feedback_range"),
+        CheckConstraint("seconds is not null or not reply_ok", name="no_reply_not_ok"),
     )
 
     id: Mapped[uuid.UUID] = _id()
     owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
     workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
     language: Mapped[str] = mapped_column(String(2), nullable=False)
-    seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    seconds: Mapped[float | None] = mapped_column(Float)
+    feedback_seconds: Mapped[float | None] = mapped_column(Float)
     reply_ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
     note: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     created_at: Mapped[datetime] = _created()
