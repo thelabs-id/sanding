@@ -399,3 +399,16 @@ details.archive .list-row { color: var(--fg-2); }
 @media (max-width: 640px) {
   .pending .list-row { grid-template-columns: 1fr; gap: var(--s3); }
 }
+
+/* Measurements */
+.window { display: flex; flex: none; gap: var(--s2); }
+.window a { white-space: nowrap; padding: 6px 12px; border: 1px solid var(--rule-2); text-decoration: none; color: var(--fg-2); font-size: 0.875rem; }
+.window a[aria-current="page"] { border-color: var(--fg); color: var(--fg); background: var(--bg-2); }
+.targets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s4); margin-bottom: var(--s8); }
+.target { display: grid; align-content: start; gap: var(--s2); border: 1px solid var(--rule-2); padding: var(--s5); }
+.target h2 { font-size: 1.125rem; }
+.target-value { font-weight: 500; overflow-wrap: anywhere; }
+.measure-col > section + section { margin-top: var(--s8); }
+.facts.stats { margin: var(--s3) 0 var(--s2); }
+@media (max-width: 960px) { .targets { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .targets { grid-template-columns: 1fr; } }

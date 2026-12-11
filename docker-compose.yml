@@ -71,6 +71,9 @@ services:
   worker:
     <<: *app
     command: ["python", "-m", "sanding.worker"]
+    environment:
+      # NFR-03: the worker probes the API each tick and records one sample a minute.
+      SANDING_API_PROBE_URL: http://api:8000/readyz
     mem_limit: 256m
     depends_on:
       migrate: { condition: service_completed_successfully }

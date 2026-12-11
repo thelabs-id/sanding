@@ -167,7 +167,7 @@ def create_reminder(session: Session, owner: Owner, *, title: str, notes: str, d
     reminder = Reminder(owner_id=owner.id, workspace_id=workspace.id, title=title, notes=notes,
                         timezone=owner.timezone, first_due_at=due_at, next_due_at=due_at, recurrence=recurrence,
                         speak_in_quiet_hours=speak_in_quiet_hours, robot_visible=robot_visible,
-                        anchor_time=wall)
+                        anchor_time=wall, schedule_since=now or utcnow())
     session.add(reminder)
     session.flush()
     audit(session, actor="owner", action="reminder.create", owner_id=owner.id, workspace_id=workspace.id,
@@ -196,6 +196,10 @@ def update_reminder(session: Session, owner: Owner, reminder_id, *, title: str, 
         _validate_due(due_at)
     if not unchanged and recurrence == "none" and due_at <= utcnow() - timedelta(minutes=1):
         raise ValueError("A one-time reminder must be in the future.")
+    if not unchanged:
+        from .measures import preserve_overdue
+
+        preserve_overdue(session, reminder, utcnow())  # before the cursor, the only trace of its misses, moves
     superseded = 0 if unchanged else cancel_open_occurrences(session, reminder, keep_at=due_at)
     reminder.title, reminder.notes = title, notes
     reminder.speak_in_quiet_hours, reminder.robot_visible = speak_in_quiet_hours, robot_visible
@@ -204,6 +208,7 @@ def update_reminder(session: Session, owner: Owner, reminder_id, *, title: str, 
         reminder.recurrence, reminder.timezone = recurrence, owner.timezone
         reminder.first_due_at = reminder.next_due_at = due_at
         reminder.anchor_time = wall
+        reminder.schedule_since = utcnow()
         reminder.status = "active"
     audit(session, actor="owner", action="reminder.update", owner_id=owner.id, workspace_id=reminder.workspace_id,
           target_type="reminder", target_id=reminder.id, recurrence=recurrence, rescheduled=not unchanged,

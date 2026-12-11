@@ -29,9 +29,13 @@ def occurrence_id(reminder_id: uuid.UUID, scheduled_at: datetime) -> uuid.UUID:
 
 def wall_time(reminder: Reminder) -> time:
     """The local time of day the owner chose, kept across DST transitions."""
-    if reminder.anchor_time is not None:
-        return reminder.anchor_time
-    return reminder.first_due_at.astimezone(ZoneInfo(reminder.timezone)).time().replace(tzinfo=None)
+    return anchor_of(reminder.anchor_time, reminder.first_due_at, reminder.timezone)
+
+
+def anchor_of(anchor_time: time | None, first_due_at: datetime, tz_name: str) -> time:
+    if anchor_time is not None:
+        return anchor_time
+    return first_due_at.astimezone(ZoneInfo(tz_name)).time().replace(tzinfo=None)
 
 
 def next_after(scheduled_at: datetime, recurrence: str, tz_name: str, anchor: time | None = None) -> datetime | None:
@@ -50,18 +54,22 @@ def next_after(scheduled_at: datetime, recurrence: str, tz_name: str, anchor: ti
     # push an occurrence past midnight (23:30 -> 00:30 next day); stepping from the normalized date
     # would then skip a day.
     try:
-        intended = local.date()
-        if datetime.combine(intended, anchor, tzinfo=tz).astimezone(UTC) != scheduled_at:
-            previous = intended - timedelta(days=1)
-            if datetime.combine(previous, anchor, tzinfo=tz).astimezone(UTC) == scheduled_at:
-                intended = previous
-        candidate = intended + timedelta(days=step)
+        candidate = _intended_date(scheduled_at, tz, anchor) + timedelta(days=step)
         if recurrence == "weekdays":
             while candidate.weekday() >= 5:
                 candidate += timedelta(days=1)
         return datetime.combine(candidate, anchor, tzinfo=tz).astimezone(UTC)
     except OverflowError:  # beyond the calendar's range: the series ends
         return None
+
+
+def _intended_date(scheduled_at: datetime, tz: ZoneInfo, anchor: time):
+    intended = scheduled_at.astimezone(tz).date()
+    if datetime.combine(intended, anchor, tzinfo=tz).astimezone(UTC) != scheduled_at:
+        previous = intended - timedelta(days=1)
+        if datetime.combine(previous, anchor, tzinfo=tz).astimezone(UTC) == scheduled_at:
+            intended = previous
+    return intended
 
 
 def expiry_for(scheduled_at: datetime, following: datetime | None) -> datetime:
@@ -120,6 +128,7 @@ def _record_reminder(session: Session, reminder: Reminder, now: datetime) -> int
                 expires_at=expires,
                 state="due" if expires > now else "expired",
                 in_quiet_hours=in_quiet_hours(scheduled, owner.timezone, owner.quiet_start, owner.quiet_end),
+                catch_up=scheduled < reminder.schedule_since,
             )
             .on_conflict_do_nothing(index_elements=["id"])
             .returning(ReminderOccurrence.id)
@@ -163,6 +172,9 @@ def cancel_open_occurrences(session: Session, reminder: Reminder, keep_at: datet
 
 def cancel_pending(session: Session, reminder: Reminder) -> int:
     """Cancelling a reminder cancels its pending occurrences."""
+    from .measures import preserve_overdue
+
+    preserve_overdue(session, reminder, utcnow())  # before the cursor, the only trace of its misses, is cleared
     reminder.status = "cancelled"
     reminder.next_due_at = None
     return cancel_open_occurrences(session, reminder)

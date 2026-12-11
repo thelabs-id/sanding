@@ -7,6 +7,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -123,6 +124,10 @@ class Reminder(Base):
     speak_in_quiet_hours: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Whether the robot tool may return this reminder's title and time to the vendor agent.
     robot_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    # When the current schedule took effect (creation, or the last edit that changed it). Due
+    # instants before it were never owed to the owner: NFR-02 does not count them.
+    schedule_since: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
+                                                     nullable=False)
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 
@@ -149,6 +154,9 @@ class ReminderOccurrence(Base):
     dispatch_state: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     playback_state: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Recorded for an instant before its schedule took effect (a past start date): not a
+    # dispatch obligation. Fixed when recorded, so a later edit cannot reclassify it.
+    catch_up: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 
@@ -211,3 +219,65 @@ class Heartbeat(Base):
     name: Mapped[str] = mapped_column(String(32), primary_key=True)
     beat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     info: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+class UptimeMinute(Base):
+    """One row per minute of runtime evidence (NFR-03).
+
+    scheduler_ok: the worker's scheduler tick ran in this minute. A minute with no row, or
+    without a tick, is a minute in which the worker, the database or the whole VPS was down.
+    api_ok: the worker's separate probe of the API's /readyz started in this minute and passed
+    (True) or failed (False); None when no probe ran. Public reachability (Caddy, DNS, TLS) is
+    not covered and needs an external monitor.
+    """
+
+    __tablename__ = "uptime_minutes"
+
+    minute: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    scheduler_ok: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    api_ok: Mapped[bool | None] = mapped_column(Boolean)
+
+
+class VoiceTrial(Base):
+    """A hand-timed voice turn on the real device (NFR-01). No transcript is stored.
+
+    seconds: end of utterance to the first substantive audible reply; None when no reply came.
+    feedback_seconds: activation to the device's local feedback (listening cue), when timed.
+    """
+
+    __tablename__ = "voice_trials"
+    __table_args__ = (
+        CheckConstraint("language in ('en', 'id')", name="language_known"),
+        CheckConstraint("seconds is null or (seconds > 0 and seconds < 120)", name="seconds_range"),
+        CheckConstraint("feedback_seconds is null or (feedback_seconds > 0 and feedback_seconds < 120)",
+                        name="feedback_range"),
+        CheckConstraint("seconds is not null or not reply_ok", name="no_reply_not_ok"),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    language: Mapped[str] = mapped_column(String(2), nullable=False)
+    seconds: Mapped[float | None] = mapped_column(Float)
+    feedback_seconds: Mapped[float | None] = mapped_column(Float)
+    reply_ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    note: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    created_at: Mapped[datetime] = _created()
+
+
+class MissedDispatch(Base):
+    """A due instant that was never recorded and whose reminder was then cancelled or rescheduled (NFR-02).
+
+    The reminder's cursor is the only trace of an unrecorded instant; this keeps the miss in the
+    measurement when the owner cleans up a stuck reminder.
+    """
+
+    __tablename__ = "missed_dispatches"
+    __table_args__ = (UniqueConstraint("reminder_id", "scheduled_at", name="uq_missed_dispatch"),)
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    reminder_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("reminders.id", ondelete="SET NULL"))
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    abandoned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

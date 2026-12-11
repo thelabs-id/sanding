@@ -3,10 +3,12 @@
 Run: uvicorn sanding.web.app:app
 """
 
+import logging
 import mimetypes
 import secrets
 import threading
 import time
+import uuid
 from datetime import time as dtime
 from datetime import timedelta
 from pathlib import Path
@@ -19,7 +21,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, text
 from starlette.middleware.sessions import SessionMiddleware
 
-from .. import memory, security, services
+from .. import measures, memory, security, services
 from ..config import settings
 from ..db import session_factory
 from ..models import Heartbeat, Owner
@@ -29,10 +31,25 @@ from ..timefmt import clock, dateline, day, edit_value, input_value, label, loca
 HERE = Path(__file__).parent
 mimetypes.add_type("font/woff2", ".woff2")
 templates = Jinja2Templates(directory=HERE / "templates")
+
+
+class QuietHealthProbes(logging.Filter):
+    """Keep successful /healthz and /readyz probes (container healthcheck, worker uptime probe) out of the
+    access log; failed probes and every other request are still logged."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5:
+            path, status = str(args[2]).split("?", 1)[0], args[4]
+            return not (path in ("/healthz", "/readyz") and status == 200)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(QuietHealthProbes())
 templates.env.globals.update(label=label, input_value=input_value, clock=clock, day=day, when=when, zone=zone,
                              phrase=phrase, edit_value=edit_value)
-NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/memory", "Memory"), ("/identity", "Companion"), ("/settings", "Settings"),
-       ("/audit", "Audit"))
+NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/memory", "Memory"), ("/identity", "Companion"),
+       ("/settings", "Settings"), ("/measurements", "Measurements"), ("/audit", "Audit"))
 RECURRENCE_TEXT = {"none": "Once", "daily": "Every day", "weekdays": "Weekdays", "weekly": "Every week"}
 templates.env.globals.update(NAV=NAV, RECURRENCE_TEXT=RECURRENCE_TEXT)
 
@@ -561,3 +578,44 @@ def memory_delete(request: Request, memory_id: str, csrf: str = Form(""), owner=
 @app.get("/audit", response_class=HTMLResponse)
 def audit_page(request: Request, owner=Depends(current_owner), session=Depends(db)):
     return page(request, "audit.html", owner=owner, events=services.recent_audit(session, owner))
+
+
+# --- Measurements (R1 gate evidence: NFR-01 to NFR-04) -------------------------------
+
+@app.get("/measurements", response_class=HTMLResponse)
+def measurements_page(request: Request, days: int = 30, owner=Depends(current_owner), session=Depends(db)):
+    days = days if days in (7, 30) else 30
+    now = utcnow()
+    return page(request, "measurements.html", owner=owner, days=days, now=now,
+                trials=measures.recent_trials(session, owner), m=measures,
+                **measures.gates(session, owner, now, days))
+
+
+@app.post("/measurements/voice")
+def voice_trial_add(request: Request, language: str = Form(""), seconds: str = Form(""), no_reply: str = Form(""),
+                    reply_ok: str = Form(""), feedback: str = Form(""), note: str = Form(""), csrf: str = Form(""),
+                    owner=Depends(current_owner), session=Depends(db)):
+    check_csrf(request, csrf)
+    try:
+        measures.add_trial(session, owner, services.personal_workspace(session, owner).id, language, seconds,
+                           reply_ok == "on", note, no_reply=no_reply == "on", feedback=feedback)
+    except ValueError as error:
+        session.rollback()
+        flash(request, str(error), "error")
+        return back("/measurements#voice")
+    flash(request, "Trial logged.")
+    return back("/measurements#voice")
+
+
+@app.post("/measurements/voice/{trial_id}/delete")
+def voice_trial_delete(request: Request, trial_id: str, csrf: str = Form(""), owner=Depends(current_owner),
+                       session=Depends(db)):
+    check_csrf(request, csrf)
+    try:
+        found = measures.delete_trial(session, owner, uuid.UUID(trial_id))
+    except ValueError:
+        found = False
+    if not found:
+        raise HTTPException(404, "Trial not found.")
+    flash(request, "Trial removed.")
+    return back("/measurements#voice")
