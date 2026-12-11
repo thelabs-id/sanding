@@ -65,7 +65,9 @@ def main() -> None:
     for name in ("reset-mfa", "set-password", "unlock"):
         sub.add_parser(name).add_argument("username")
     sub.add_parser("generate-keys")
-    sub.add_parser("post-restore", help="run after restoring a backup, before starting api and mcp")
+    restore = sub.add_parser("post-restore", help="run after restoring a backup, before starting api and mcp")
+    restore.add_argument("--keep-credentials", action="store_true",
+                         help="keep restored passwords and authenticator secrets (only if none changed since the snapshot)")
     args = parser.parse_args()
 
     if args.command == "generate-keys":
@@ -74,7 +76,7 @@ def main() -> None:
         return
 
     if args.command == "post-restore":
-        post_restore()
+        post_restore(keep_credentials=args.keep_credentials)
         return
 
     # Prompt before opening a transaction, so no row lock is held while waiting for the operator.
@@ -106,21 +108,48 @@ def main() -> None:
             print("Login lock cleared.")
 
 
-def post_restore() -> None:
-    """After restoring a backup: nothing revoked after the snapshot may come back.
+UNUSABLE_PASSWORD = "!reset-required"  # not an Argon2 hash: verification always fails
 
-    Signs out every session (including cookies issued before the snapshot) and turns off
-    robot access with its approval, so the owner re-confirms it in the console.
+
+def schema_is_current(session) -> bool:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import text
+
+    head = ScriptDirectory.from_config(Config(os.environ.get("SANDING_ALEMBIC_INI", "/app/alembic.ini"))).get_current_head()
+    return session.execute(text("select version_num from alembic_version")).scalar() == head
+
+
+def post_restore(keep_credentials: bool = False) -> None:
+    """After restoring a backup: nothing revoked or rotated after the snapshot may come back.
+
+    Signs out every session (including cookies issued before the snapshot), turns off robot
+    access with its approval, and - unless the operator confirms no credential changed since the
+    snapshot - disables the restored password and authenticator secret, so the owner sets new
+    ones with set-password and reset-mfa.
     """
     with session_scope() as session:
+        if not schema_is_current(session):
+            sys.exit("The restored database is not at the current schema. Run the migrate service "
+                     "(alembic upgrade head) first, then run post-restore again.")
         owners = list(session.scalars(select(Owner).with_for_update()))
         for owner in owners:
             # A random epoch matches no cookie issued before or after the snapshot.
             owner.session_epoch = secrets.randbelow(2**29) + 2**30  # headroom below 2**31
             owner.robot_reminder_access, owner.robot_access_approved_at = False, None
-            services.audit(session, actor="system", action="ops.post_restore", owner_id=owner.id)
-    print(f"Signed out every session and turned off robot access for {len(owners)} owner(s). "
-          "Sign in again and re-enable robot access in Settings if you still want it.")
+            if not keep_credentials:
+                owner.password_hash = UNUSABLE_PASSWORD
+                owner.totp_secret_enc = security.encrypt_secret(security.new_totp_secret())  # never shown
+                owner.totp_last_step = 0
+            services.audit(session, actor="system", action="ops.post_restore", owner_id=owner.id,
+                           credentials_reset=not keep_credentials)
+    print(f"Signed out every session and turned off robot access for {len(owners)} owner(s).")
+    if keep_credentials:
+        print("Passwords and authenticator secrets were kept as restored.")
+    else:
+        print("Restored passwords and authenticator secrets were disabled. For each owner run:\n"
+              "  python -m sanding.cli set-password <username>\n  python -m sanding.cli reset-mfa <username>")
+
 
 if __name__ == "__main__":
     main()

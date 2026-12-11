@@ -47,7 +47,10 @@ class Redactor(logging.Filter):
         candidates = [secret]
         if parts and parts.query:
             candidates.append(parts.query)
-            candidates += [value for _, value in parse_qsl(parts.query) if len(value) >= 6]
+            # each value both as sent (percent-encoded) and decoded
+            raw = [pair.partition("=")[2] for pair in parts.query.split("&")]
+            decoded = [value for _, value in parse_qsl(parts.query, keep_blank_values=True)]
+            candidates += [value for value in (*raw, *decoded) if len(value) >= 4]
         # longest first, so a full URL is replaced before its pieces
         self.secrets = sorted({c for c in candidates if c}, key=len, reverse=True)
 

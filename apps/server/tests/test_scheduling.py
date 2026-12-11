@@ -220,3 +220,20 @@ def test_stale_form_resubmitting_the_fired_time_keeps_that_occurrence(session):
     session.commit()
     states = [o.state for o in session.scalars(select(ReminderOccurrence))]
     assert states == ["due"] and len(services.due_now(session, owner)) == 1
+
+
+def test_changing_only_the_wall_time_inside_a_dst_gap_is_saved(session):
+    from datetime import time as t
+    from zoneinfo import ZoneInfo
+    owner = make_owner(session, tz="America/New_York")
+    due_230, wall_230 = services.parse_local_with_wall("2027-03-14T02:30", "America/New_York")
+    due_330, wall_330 = services.parse_local_with_wall("2027-03-14T03:30", "America/New_York")
+    assert due_230 == due_330  # both normalize to the same instant
+    reminder = services.create_reminder(session, owner, title="Run", notes="", recurrence="daily", due_at=due_230,
+                                        wall=wall_230, now=due_230 - timedelta(days=1))
+    services.update_reminder(session, owner, reminder.id, title="Run", notes="", recurrence="daily", due_at=due_330,
+                             speak_in_quiet_hours=False, wall=wall_330)
+    session.commit()
+    assert reminder.anchor_time == t(3, 30)
+    following = scheduling.next_after(due_330, "daily", "America/New_York", scheduling.wall_time(reminder))
+    assert following.astimezone(ZoneInfo("America/New_York")).strftime("%H:%M") == "03:30"

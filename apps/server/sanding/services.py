@@ -181,8 +181,10 @@ def update_reminder(session: Session, owner: Owner, reminder_id, *, title: str, 
     title, notes = _validate_reminder(title, notes, recurrence)
     if recurrence == "none" and due_at <= utcnow() - timedelta(minutes=1):
         raise ValueError("A one-time reminder must be in the future.")
+    from .scheduling import wall_time
     unchanged = (reminder.status == "active" and due_at == reminder.next_due_at
-                 and recurrence == reminder.recurrence and reminder.timezone == owner.timezone)
+                 and recurrence == reminder.recurrence and reminder.timezone == owner.timezone
+                 and (wall is None or wall == wall_time(reminder)))
     superseded = 0 if unchanged else cancel_open_occurrences(session, reminder, keep_at=due_at)
     reminder.title, reminder.notes = title, notes
     reminder.speak_in_quiet_hours, reminder.robot_visible = speak_in_quiet_hours, robot_visible

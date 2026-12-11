@@ -70,3 +70,13 @@ def test_late_heartbeat_cannot_overwrite_disconnected(monkeypatch):
     mcp_connector.report(False)            # session ended
     mcp_connector.report(True, generation)  # heartbeat that was already in flight
     assert writes == [False]
+
+
+def test_redaction_covers_percent_encoded_values():
+    import logging as _l
+    redactor = mcp_connector.Redactor("wss://api.example/mcp/?token=ab%2Bcd%2Fef12&agent=x1y2")
+    for message in ("raw ab%2Bcd%2Fef12 here", "decoded ab+cd/ef12 here", "short x1y2"):
+        record = _l.LogRecord("t", _l.INFO, __file__, 1, "%s", (message,), None)
+        redactor.filter(record)
+        text = record.getMessage()
+        assert "ab%2B" not in text and "ab+cd" not in text and "x1y2" not in text

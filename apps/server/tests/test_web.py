@@ -167,16 +167,33 @@ def test_mfa_is_ip_throttled(client, session):
         web._ip_failures.clear()
 
 
-def test_post_restore_revokes_sessions_and_robot_access(client, session, monkeypatch):
+def test_post_restore_revokes_sessions_access_and_credentials(client, session, monkeypatch):
     from sanding import cli
     from sanding.models import Owner
     owner = make_owner(session, robot_access=True)
     login(client)
+    monkeypatch.setattr(cli, "schema_is_current", lambda s: True)
     cli.post_restore()
     session.expire_all()
     owner = session.get(Owner, owner.id)
     assert not owner.robot_reminder_access and owner.robot_access_approved_at is None
     assert client.get("/", follow_redirects=False).status_code == 303
+    other = TestClient(app, base_url="https://testserver")
+    page = other.get("/login")
+    r = other.post("/login", data={"username": "owner", "password": PASSWORD, "csrf": csrf_of(page)})
+    assert "Incorrect" in r.text  # the restored password no longer works
+
+
+def test_post_restore_can_keep_credentials_and_refuses_old_schema(client, session, monkeypatch):
+    import pytest as _pytest
+    from sanding import cli
+    make_owner(session)
+    monkeypatch.setattr(cli, "schema_is_current", lambda s: False)
+    with _pytest.raises(SystemExit):
+        cli.post_restore()
+    monkeypatch.setattr(cli, "schema_is_current", lambda s: True)
+    cli.post_restore(keep_credentials=True)
+    assert login(client).headers["location"] == "/"
 
 
 def test_identity_save_through_the_form(client, session):
@@ -195,3 +212,10 @@ def test_every_page_renders_for_a_new_owner(client, session):
     for path in ("/", "/reminders", "/identity", "/settings", "/audit"):
         r = client.get(path)
         assert r.status_code == 200 and "style=" not in r.text and "<script" not in r.text
+
+
+def test_cli_module_runs_as_a_script():
+    import subprocess
+    import sys
+    result = subprocess.run([sys.executable, "-m", "sanding.cli", "--help"], capture_output=True, text=True)
+    assert result.returncode == 0 and "post-restore" in result.stdout
