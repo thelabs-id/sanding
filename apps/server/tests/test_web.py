@@ -1,5 +1,4 @@
 import re
-import time
 
 import pyotp
 import pytest
@@ -154,6 +153,7 @@ def test_invalid_settings_change_nothing_and_access_needs_approval(client, sessi
 
 def test_mfa_is_ip_throttled(client, session):
     import time as _t
+
     from sanding.web import app as web
     make_owner(session)
     page = client.get("/login")
@@ -186,6 +186,7 @@ def test_post_restore_revokes_sessions_access_and_credentials(client, session, m
 
 def test_post_restore_can_keep_credentials_and_refuses_old_schema(client, session, monkeypatch):
     import pytest as _pytest
+
     from sanding import cli
     make_owner(session)
     monkeypatch.setattr(cli, "schema_is_current", lambda s: False)

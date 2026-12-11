@@ -1,6 +1,6 @@
 import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -186,7 +186,7 @@ def test_post_restore_refuses_without_a_ledger(session, ledger, monkeypatch):
 
 
 def test_memory_console_flow(client, session):
-    owner = make_owner(session)
+    make_owner(session)
     login(client)
     page = client.get("/memory")
     assert page.status_code == 200 and "Nothing remembered yet" in page.text and "style=" not in page.text
@@ -281,7 +281,7 @@ def test_consent_is_checked_inside_the_data_query(session):
     owner = make_owner(session, robot_access=True, memory_access=True)
     memory.create_memory(session, owner, "I like rain")
     services.create_reminder(session, owner, title="Pay rent", notes="", recurrence="none",
-                             due_at=datetime.now(timezone.utc) + timedelta(hours=1))
+                             due_at=datetime.now(UTC) + timedelta(hours=1))
     session.commit()
     workspace = services.personal_workspace(session, owner)
     owner.robot_memory_access = owner.robot_reminder_access = False
@@ -293,7 +293,7 @@ def test_consent_is_checked_inside_the_data_query(session):
 
 
 def test_remember_rechecks_consent_under_the_owner_lock(session, monkeypatch):
-    owner = make_owner(session, memory_access=True)
+    make_owner(session, memory_access=True)
     real_lock = services.lock_owner
 
     def revoke_then_lock(s, o):

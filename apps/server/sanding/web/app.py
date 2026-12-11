@@ -7,7 +7,8 @@ import mimetypes
 import secrets
 import threading
 import time
-from datetime import time as dtime, timedelta
+from datetime import time as dtime
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -351,7 +352,7 @@ def edit_reminder_form(request: Request, reminder_id: str, owner=Depends(current
     try:
         reminder = services.get_reminder(session, owner, reminder_id)
     except (services.NotFound, ValueError):
-        raise HTTPException(404, "Reminder not found.")
+        raise HTTPException(404, "Reminder not found.") from None
     return page(request, "reminders.html", owner=owner, reminders=services.list_reminders(session, owner),
                 editing=reminder)
 
@@ -368,7 +369,7 @@ def edit_reminder(request: Request, reminder_id: str, title: str = Form(""), not
         services.update_reminder(session, owner, reminder_id, schedule_untouched=untouched, **_reminder_form(
             owner, title, notes, due_local, recurrence, speak_in_quiet_hours, hide_from_robot))
     except services.NotFound:
-        raise HTTPException(404, "Reminder not found.")
+        raise HTTPException(404, "Reminder not found.") from None
     except ValueError as error:
         flash(request, str(error), "error")
         return back(f"/reminders/{reminder_id}")
@@ -383,7 +384,7 @@ def cancel_reminder(request: Request, reminder_id: str, csrf: str = Form(""), ow
     try:
         services.cancel_reminder(session, owner, reminder_id)
     except (services.NotFound, ValueError):
-        raise HTTPException(404, "Reminder not found.")
+        raise HTTPException(404, "Reminder not found.") from None
     flash(request, "Reminder cancelled, along with any pending occurrences.")
     return back("/reminders")
 
@@ -395,7 +396,7 @@ def acknowledge(request: Request, occurrence_id: str, csrf: str = Form(""), owne
     try:
         done = services.acknowledge(session, owner, occurrence_id)
     except (services.NotFound, ValueError):
-        raise HTTPException(404, "Occurrence not found.")
+        raise HTTPException(404, "Occurrence not found.") from None
     flash(request, "Marked done." if done else "That reminder is no longer due; nothing changed.",
           "ok" if done else "error")
     return back("/")
@@ -432,7 +433,7 @@ def rollback_identity(request: Request, version: int, csrf: str = Form(""), owne
     try:
         profile = services.rollback_profile(session, owner, version)
     except services.NotFound:
-        raise HTTPException(404, "Version not found.")
+        raise HTTPException(404, "Version not found.") from None
     flash(request, f"Restored version {version} as version {profile.version}.")
     return back("/identity")
 
@@ -508,7 +509,7 @@ def memory_edit_form(request: Request, memory_id: str, owner=Depends(current_own
     try:
         editing = memory.get_memory(session, owner, memory_id)
     except services.NotFound:
-        raise HTTPException(404, "Memory not found.")
+        raise HTTPException(404, "Memory not found.") from None
     return _memory_page(request, session, owner, editing=editing)
 
 
@@ -520,7 +521,7 @@ def memory_edit(request: Request, memory_id: str, text: str = Form(""), private:
         memory.update_memory(session, owner, memory_id, text, robot_visible=private != "on",
                              expected_version=int(version) if version.isdigit() else -1)
     except services.NotFound:
-        raise HTTPException(404, "Memory not found.")
+        raise HTTPException(404, "Memory not found.") from None
     except (ValueError, memory.LedgerUnavailable) as error:
         session.rollback()  # e.g. the row was flushed but its ledger entry could not be written
         flash(request, str(error), "error")
@@ -536,7 +537,7 @@ def memory_confirm(request: Request, memory_id: str, csrf: str = Form(""), owner
     try:
         memory.confirm_memory(session, owner, memory_id)
     except services.NotFound:
-        raise HTTPException(404, "Memory not found.")
+        raise HTTPException(404, "Memory not found.") from None
     flash(request, "Confirmed. The robot can use it now." if owner.robot_memory_access else "Confirmed.")
     return back("/memory")
 
@@ -548,7 +549,7 @@ def memory_delete(request: Request, memory_id: str, csrf: str = Form(""), owner=
     try:
         memory.delete_memory(session, owner, memory_id)
     except services.NotFound:
-        raise HTTPException(404, "Memory not found.")
+        raise HTTPException(404, "Memory not found.") from None
     except memory.LedgerUnavailable as error:
         session.rollback()
         flash(request, str(error), "error")

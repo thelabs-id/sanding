@@ -2,7 +2,7 @@
 
 import logging
 import uuid
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
@@ -18,12 +18,12 @@ MAX_CATCH_UP = 1000
 
 
 def utcnow():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def occurrence_id(reminder_id: uuid.UUID, scheduled_at: datetime) -> uuid.UUID:
     """Stable id from the reminder id and the scheduled UTC instant."""
-    instant = scheduled_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    instant = scheduled_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     return uuid.uuid5(OCCURRENCE_NAMESPACE, f"{reminder_id}:{instant}")
 
 
@@ -51,15 +51,15 @@ def next_after(scheduled_at: datetime, recurrence: str, tz_name: str, anchor: ti
     # would then skip a day.
     try:
         intended = local.date()
-        if datetime.combine(intended, anchor, tzinfo=tz).astimezone(timezone.utc) != scheduled_at:
+        if datetime.combine(intended, anchor, tzinfo=tz).astimezone(UTC) != scheduled_at:
             previous = intended - timedelta(days=1)
-            if datetime.combine(previous, anchor, tzinfo=tz).astimezone(timezone.utc) == scheduled_at:
+            if datetime.combine(previous, anchor, tzinfo=tz).astimezone(UTC) == scheduled_at:
                 intended = previous
         candidate = intended + timedelta(days=step)
         if recurrence == "weekdays":
             while candidate.weekday() >= 5:
                 candidate += timedelta(days=1)
-        return datetime.combine(candidate, anchor, tzinfo=tz).astimezone(timezone.utc)
+        return datetime.combine(candidate, anchor, tzinfo=tz).astimezone(UTC)
     except OverflowError:  # beyond the calendar's range: the series ends
         return None
 

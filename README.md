@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/thelabs-id/sanding/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/thelabs-id/sanding/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-3B8258"></a>
   <img alt="Stage: R1 pilot in development" src="https://img.shields.io/badge/stage-R1%20pilot%20in%20development-B7791F">
   <img alt="First device: M5Stack StackChan K151" src="https://img.shields.io/badge/first%20device-StackChan%20K151-555">
@@ -114,6 +115,10 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   with rclone. A restore drill decrypts the newest backup into a throwaway
   database. A `post-restore` step signs out every session and switches robot
   access off until the owner approves it again.
+- **Continuous integration.** Every push to `main` and every pull request runs
+  lint (ruff, ShellCheck), the full test suite on PostgreSQL, migration up and
+  down checks, an image build, a secret scan of the whole history and a
+  dependency audit. Dependabot proposes updates weekly.
 
 ### Measured in R0
 
@@ -216,7 +221,11 @@ cd apps/server
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[test]"
 SANDING_TEST_DATABASE_URL=postgresql+psycopg://sanding:sanding@localhost:5432/sanding_test pytest
+pip install -e ".[dev]" && ruff check .   # the same lint CI runs
 ```
+
+CI runs these checks on every pull request; see
+[DEPLOYMENT.md](docs/DEPLOYMENT.md#continuous-integration).
 
 ## Privacy and security
 

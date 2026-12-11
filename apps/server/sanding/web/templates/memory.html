@@ -35,6 +35,17 @@
   </section>
 
   <div>
+    <form method="get" action="/memory" class="memory-search" role="search">
+      <label for="q" class="search-label">Search memory</label>
+      <div class="search-row">
+        <input id="q" name="q" type="search" maxlength="100" placeholder="A word, e.g. coffee" value="{{ query }}">
+        <button class="quiet">Search</button>
+      </div>
+      {% if query %}
+      <p class="search-result">{{ (pending|length) + (active|length) }} {{ 'match' if (pending|length) + (active|length) == 1 else 'matches' }} for “{{ query }}” · <a href="/memory">Clear search</a></p>
+      {% endif %}
+    </form>
+
     {% if pending %}
     <section aria-labelledby="pending-h" class="pending">
       <div class="section-title"><h2 id="pending-h">Waiting for you</h2><span class="count">{{ pending|length }}</span></div>
@@ -67,11 +78,6 @@
 
     <section aria-labelledby="list-h">
       <div class="section-title"><h2 id="list-h">Remembered</h2><span class="count">{{ active|length }}</span></div>
-      <form method="get" action="/memory" class="search" role="search">
-        <label class="visually-hidden" for="q">Search memory</label>
-        <input id="q" name="q" type="search" maxlength="100" placeholder="Search, e.g. coffee" value="{{ query }}">
-        <button class="quiet small">Search</button>{% if query %} <a href="/memory">Clear</a>{% endif %}
-      </form>
       {% for m in active %}
       <div class="list-row{% if editing and editing.id == m.id %} editing{% endif %}">
         <div>

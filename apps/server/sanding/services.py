@@ -1,7 +1,7 @@
 """Owner-scoped domain operations shared by the console, worker, CLI and MCP tools."""
 
 import uuid
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select, update
@@ -122,10 +122,10 @@ def parse_local_with_wall(value: str, tz_name: str) -> tuple[datetime, time]:
     local = datetime.fromisoformat(value)
     if local.tzinfo is not None:
         raise ValueError("Give a local date and time without an offset.")
-    return local.replace(tzinfo=ZoneInfo(tz_name)).astimezone(timezone.utc), local.time()
+    return local.replace(tzinfo=ZoneInfo(tz_name)).astimezone(UTC), local.time()
 
 
-EARLIEST, LATEST = datetime(2000, 1, 1, tzinfo=timezone.utc), datetime(2100, 1, 1, tzinfo=timezone.utc)
+EARLIEST, LATEST = datetime(2000, 1, 1, tzinfo=UTC), datetime(2100, 1, 1, tzinfo=UTC)
 
 
 def _validate_due(due_at: datetime) -> None:

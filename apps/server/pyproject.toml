@@ -23,6 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8.3", "httpx>=0.28"]
+dev = ["ruff>=0.17"]
 
 [build-system]
 requires = ["setuptools>=75"]
@@ -36,3 +37,18 @@ sanding = ["web/templates/*.html", "web/static/*", "web/static/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# B008: FastAPI declares dependencies and form fields as call defaults (Depends(), Form()).
+# E501: long lines are mostly prose (tool descriptions the vendor agent reads verbatim); style, not bugs.
+ignore = ["B008", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# conftest sets the environment before importing the app; fixtures are imported by name.
+"tests/conftest.py" = ["E402"]
+"tests/*.py" = ["F811"]

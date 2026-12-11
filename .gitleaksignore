@@ -1,0 +1,6 @@
+# Deliberately fake values in tests (checked: they match no production key).
+8387c952e4269b522391276ca6d749a8a2286588:apps/server/tests/test_memory.py:stripe-access-token:34
+0df13e0e886a232208ab87ee7ef8b9eb0c8bc2bf:apps/server/tests/test_connector.py:generic-api-key:87
+b821fe5564d437d35eeab5bdd05b260263a51da4:apps/server/tests/conftest.py:generic-api-key:5
+b821fe5564d437d35eeab5bdd05b260263a51da4:apps/server/tests/conftest.py:generic-api-key:6
+fc48d4d0112ed9115ffca21ef77feb8fe51bbd43:.github/workflows/ci.yml:generic-api-key:68
