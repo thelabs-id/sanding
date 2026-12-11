@@ -29,9 +29,13 @@ def occurrence_id(reminder_id: uuid.UUID, scheduled_at: datetime) -> uuid.UUID:
 
 def wall_time(reminder: Reminder) -> time:
     """The local time of day the owner chose, kept across DST transitions."""
-    if reminder.anchor_time is not None:
-        return reminder.anchor_time
-    return reminder.first_due_at.astimezone(ZoneInfo(reminder.timezone)).time().replace(tzinfo=None)
+    return anchor_of(reminder.anchor_time, reminder.first_due_at, reminder.timezone)
+
+
+def anchor_of(anchor_time: time | None, first_due_at: datetime, tz_name: str) -> time:
+    if anchor_time is not None:
+        return anchor_time
+    return first_due_at.astimezone(ZoneInfo(tz_name)).time().replace(tzinfo=None)
 
 
 def next_after(scheduled_at: datetime, recurrence: str, tz_name: str, anchor: time | None = None) -> datetime | None:

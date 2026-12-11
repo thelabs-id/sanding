@@ -17,10 +17,11 @@ record() {
   local args=(--seconds "$(( ${ended:-$(date +%s)} - started ))" --source "$source")
   [ -n "$backup_age" ] && args+=(--backup-age-seconds "$backup_age")
   [ "$1" = failed ] && args+=(--failed)
-  if ! docker compose --project-directory "$SANDING_APP_DIR" exec -T api python -m sanding.cli record-drill \
-      "${args[@]}" > /dev/null 2>&1; then
+  local command=(docker compose --project-directory "$SANDING_APP_DIR" exec -T api python -m sanding.cli record-drill
+                 "${args[@]}")
+  if ! "${command[@]}" > /dev/null 2>&1; then
     echo "ERROR: the drill result was not recorded in Sanding. When the api is up, record it with:" >&2
-    echo "  docker compose --project-directory $SANDING_APP_DIR exec -T api python -m sanding.cli record-drill ${args[*]}" >&2
+    printf '  ' >&2; printf '%q ' "${command[@]}" >&2; echo >&2
     return 1
   fi
 }

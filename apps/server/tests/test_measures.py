@@ -154,6 +154,41 @@ def test_dispatch_counts_overdue_unrecorded_reminders_as_misses(session):
     assert d.late[0][2] is False and d.late[0][1] == pytest.approx(600)
 
 
+def test_a_stuck_recurring_reminder_counts_every_missed_instant_in_the_window(session):
+    owner = make_owner(session)
+    healthy(session, minutes(NOW.replace(second=0) - timedelta(days=9), 9 * 24 * 60 + 1))
+    stuck_since = NOW.replace(second=0) - timedelta(days=8, hours=1)     # before the 7-day window
+    add_reminder(session, owner, created_at=stuck_since - timedelta(days=1), next_due_at=stuck_since)
+    session.commit()
+    d = measures.dispatch(session, owner, NOW, days=7)
+    assert (d.counted, d.unrecorded, d.on_time) == (7, 7, 0)            # one per day inside the window
+    assert measures.dispatch(session, owner, NOW, days=30).unrecorded == 9      # 8 days ago through 1 hour ago
+
+
+def test_dispatch_waits_for_the_deadline_minute_to_close(session):
+    owner = make_owner(session)
+    now = NOW.replace(second=10)                                         # 12:00:10, minute in progress
+    healthy(session, minutes(now.replace(second=0) - 10 * MIN, 10))     # no tick yet in 12:00
+    reminder = add_reminder(session, owner, created_at=now - timedelta(hours=1))
+    occur(session, reminder, now - timedelta(seconds=65), 90)            # due 11:59:05, deadline in 12:00
+    occur(session, reminder, now - timedelta(seconds=125), 70)           # due 11:58:05, deadline closed: late
+    session.commit()
+    d = measures.dispatch(session, owner, now, days=7)
+    assert (d.counted, d.on_time, d.excluded_downtime) == (1, 0, 0)
+
+
+def test_an_on_time_recording_is_never_excused_away(session):
+    owner = make_owner(session)
+    base = NOW.replace(second=0) - 20 * MIN
+    healthy(session, [base])                                              # the scheduler ran at the due minute ...
+    healthy(session, minutes(base + 2 * MIN, 10))                         # ... then missed the next one
+    reminder = add_reminder(session, owner, created_at=base - timedelta(hours=1))
+    occur(session, reminder, base + timedelta(seconds=40), 10)            # recorded on time before the gap
+    session.commit()
+    d = measures.dispatch(session, owner, NOW, days=7)
+    assert (d.counted, d.on_time, d.excluded_downtime) == (1, 1, 0)
+
+
 def test_dispatch_window_uses_whole_minutes(session):
     owner = make_owner(session)
     start = NOW.replace(second=0) - timedelta(days=7)
@@ -183,6 +218,7 @@ def test_voice_trials_validate_and_summarise(session):
     for language, seconds, message in [("fr", "3", "English or Indonesian"), ("en", "soon", "reply time in seconds"),
                                        ("en", "0", "more than 0"), ("en", "120", "under 120"),
                                        ("en", "nan", "more than 0"), ("en", "inf", "more than 0"),
+                                       ("en", "0.004", "more than 0"), ("en", "119.999", "under 120"),
                                        ("en", "", "reply time in seconds")]:
         with pytest.raises(ValueError, match=message):
             measures.add_trial(session, owner, ws, language, seconds, True, "")

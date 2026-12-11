@@ -10,11 +10,12 @@ import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from sqlalchemy import case, delete, select
+from sqlalchemy import DateTime, case, delete, null, select, union_all
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from .models import AuditEvent, Owner, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
+from .scheduling import MAX_CATCH_UP, anchor_of, next_after
 
 VOICE_TARGET_P95 = 5.0          # NFR-01: seconds, end of utterance to first substantive audible reply
 DISPATCH_TARGET_SECONDS = 60    # NFR-02: recorded within 60 s ...
@@ -141,28 +142,44 @@ class Dispatch:
 
 
 def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispatch:
-    """Occurrences due in whole minutes of the window whose 60-second deadline has passed.
+    """Due instants in whole minutes of the window, judged once their deadline's minute has closed.
 
     Only scheduler evidence excuses an occurrence ("while the VPS scheduler and database are
-    available"): a failing API probe does not, and downtime after the deadline does not either.
+    available"): a failing API probe does not, downtime after the deadline does not, and an
+    occurrence already recorded on time is on time whatever happened afterwards.
     """
     start = minute_of(now) - timedelta(days=days)
-    cutoff = min(minute_of(now), now - timedelta(seconds=DISPATCH_TARGET_SECONDS))
-    recorded = session.execute(
-        select(ReminderOccurrence.scheduled_at, ReminderOccurrence.recorded_at, Reminder.created_at)
-        .join(Reminder, Reminder.id == ReminderOccurrence.reminder_id)
-        .where(ReminderOccurrence.owner_id == owner.id, ReminderOccurrence.scheduled_at >= start,
-               ReminderOccurrence.scheduled_at < cutoff)).all()
-    # The worker records every past occurrence of a reminder in one pass and then moves next_due_at
-    # forward, so an active reminder whose next_due_at is past the deadline has not been recorded.
-    pending = session.execute(
-        select(Reminder.next_due_at, Reminder.created_at)
-        .where(Reminder.owner_id == owner.id, Reminder.status == "active", Reminder.next_due_at.is_not(None),
-               Reminder.next_due_at >= start, Reminder.next_due_at < cutoff)).all()
-    items = [(due, rec, created) for due, rec, created in recorded] + [(due, None, created) for due, created in pending]
+    # A deadline falling in the minute in progress is not judged: that minute's evidence is incomplete.
+    cutoff = minute_of(now) - timedelta(seconds=DISPATCH_TARGET_SECONDS)
+    reminder_cols = (Reminder.created_at, Reminder.recurrence, Reminder.timezone, Reminder.anchor_time,
+                     Reminder.first_due_at)
+    recorded = (select(ReminderOccurrence.scheduled_at.label("due"), ReminderOccurrence.recorded_at.label("rec"),
+                       *reminder_cols)
+                .join(Reminder, Reminder.id == ReminderOccurrence.reminder_id)
+                .where(ReminderOccurrence.owner_id == owner.id, ReminderOccurrence.scheduled_at >= start,
+                       ReminderOccurrence.scheduled_at < cutoff))
+    # next_due_at is the first instant the worker has not recorded yet, so for an active reminder
+    # every instant from it up to the cutoff is outstanding, even when it lies before the window.
+    outstanding = (select(Reminder.next_due_at.label("due"), null().cast(DateTime(timezone=True)).label("rec"),
+                          *reminder_cols)
+                   .where(Reminder.owner_id == owner.id, Reminder.status == "active",
+                          Reminder.next_due_at.is_not(None), Reminder.next_due_at < cutoff))
+    # One statement, one snapshot: a tick committing between two reads cannot drop an occurrence.
+    items = []
+    for due, rec, created, recurrence, tz_name, anchor_time, first_due in session.execute(union_all(recorded, outstanding)):
+        if rec is not None:
+            items.append((due, rec, created))
+            continue
+        anchor = anchor_of(anchor_time, first_due, tz_name)
+        for _ in range(MAX_CATCH_UP):
+            if due is None or due >= cutoff:
+                break
+            if due >= start:
+                items.append((due, None, created))
+            due = next_after(due, recurrence, tz_name, anchor)
 
     first = _first_sample(session)
-    rows = _samples(session, start, minute_of(now) + MINUTE) if first is not None else {}
+    rows = _samples(session, start, minute_of(now)) if first is not None else {}
 
     def scheduler_down(due: datetime) -> bool:
         moment, last = minute_of(due), minute_of(due + timedelta(seconds=DISPATCH_TARGET_SECONDS))
@@ -177,13 +194,14 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
         if due < created:
             result.excluded_backdated += 1
             continue
-        if scheduler_down(due):
+        delay = ((rec or now) - due).total_seconds()
+        on_time = rec is not None and delay <= DISPATCH_TARGET_SECONDS
+        if not on_time and scheduler_down(due):
             result.excluded_downtime += 1
             continue
-        delay = ((rec or now) - due).total_seconds()
         result.counted += 1
         delays.append(delay)
-        if rec is not None and delay <= DISPATCH_TARGET_SECONDS:
+        if on_time:
             result.on_time += 1
         else:
             result.unrecorded += rec is None
@@ -214,9 +232,10 @@ def _seconds(text: str, what: str) -> float:
         value = float(text.strip().replace(",", "."))
     except ValueError:
         raise ValueError(f"Enter the {what} in seconds, for example 3.4.") from None
-    if not math.isfinite(value) or not 0 < value < 120:
+    value = round(value, 2) if math.isfinite(value) else value
+    if not math.isfinite(value) or not 0 < value < 120:  # checked after rounding: what is stored is what was checked
         raise ValueError(f"The {what} must be more than 0 and under 120 seconds.")
-    return round(value, 2)
+    return value
 
 
 def add_trial(session: Session, owner: Owner, workspace_id, language: str, seconds: str, reply_ok: bool,

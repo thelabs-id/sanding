@@ -28,7 +28,9 @@ The page shows p50 and p95 per language with the nearest-rank method. It reads *
 
 **Target:** at least 95% of due occurrences recorded within 60 s while the VPS scheduler and database are available.
 
-Each occurrence stores when it was due (`scheduled_at`) and when the worker recorded it (`recorded_at`). The delay is the difference. An occurrence is judged once its 60-second deadline has passed, and the minute in progress is never judged. A reminder that is past its deadline but **still not recorded** counts as a miss; because the worker records a reminder's overdue occurrences in one pass, it counts once however many occurrences it has skipped.
+Each occurrence stores when it was due (`scheduled_at`) and when the worker recorded it (`recorded_at`). The delay is the difference. An occurrence is judged only after the minute holding its 60-second deadline has closed, so the evidence for it is complete. A recording made within the deadline is on time, whatever happened afterwards.
+
+A due time that is past its deadline but **still not recorded** counts as a miss. For a stuck repeating reminder, every due time it has missed inside the period counts, worked out with the same recurrence rules the scheduler uses, even when it got stuck before the period began. Recorded and outstanding occurrences are read in one database statement, so a scheduler tick in between cannot drop either.
 
 Two kinds of occurrence are left out of the share and counted separately:
 - **Due while the scheduler was down:** a minute between the due time and the 60-second deadline has no scheduler tick (see NFR-03). Only scheduler evidence counts here: a failing API check does not excuse a late reminder, and neither does downtime after the deadline.
