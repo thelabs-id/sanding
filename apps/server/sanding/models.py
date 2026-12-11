@@ -1,0 +1,157 @@
+"""Durable records. Every owner-data row carries owner_id and workspace_id (WS-01)."""
+
+import uuid
+from datetime import datetime, time
+
+from sqlalchemy import (
+    Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text, Time, UniqueConstraint, func,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def _id():
+    return mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+
+
+def _created():
+    return mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+def _updated():
+    return mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class Owner(Base):
+    __tablename__ = "owners"
+
+    id: Mapped[uuid.UUID] = _id()
+    username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    totp_secret_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    totp_last_step: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), default="Asia/Jakarta", nullable=False)
+    quiet_start: Mapped[time] = mapped_column(Time, default=time(22, 0), nullable=False)
+    quiet_end: Mapped[time] = mapped_column(Time, default=time(7, 0), nullable=False)
+    robot_reminder_access: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    failed_logins: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class Workspace(Base):
+    __tablename__ = "workspaces"
+    __table_args__ = (UniqueConstraint("owner_id", "name"),)
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), default="personal", nullable=False)
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class CompanionProfile(Base):
+    """Versioned identity presentation settings (ID-01). Never permissions."""
+
+    __tablename__ = "companion_profiles"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "version"),
+        CheckConstraint("locale in ('en', 'id')", name="locale_supported"),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    locale: Mapped[str] = mapped_column(String(8), nullable=False)
+    voice_ref: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    tone: Mapped[str] = mapped_column(String(64), default="warm", nullable=False)
+    humor: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    curiosity: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
+    formality: Mapped[int] = mapped_column(Integer, default=40, nullable=False)
+    verbosity: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    proactivity: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    note: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    created_at: Mapped[datetime] = _created()
+
+
+class Reminder(Base):
+    __tablename__ = "reminders"
+    __table_args__ = (
+        CheckConstraint("recurrence in ('none', 'daily', 'weekdays', 'weekly')", name="recurrence_known"),
+        CheckConstraint("status in ('active', 'completed', 'cancelled')", name="status_known"),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    first_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    recurrence: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
+    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
+    speak_in_quiet_hours: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class ReminderOccurrence(Base):
+    """One due instance. The id is derived from reminder id and scheduled UTC instant."""
+
+    __tablename__ = "reminder_occurrences"
+    __table_args__ = (
+        UniqueConstraint("reminder_id", "scheduled_at"),
+        CheckConstraint("state in ('due', 'acknowledged', 'expired', 'cancelled')", name="state_known"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    reminder_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("reminders.id", ondelete="CASCADE"), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default="due", nullable=False)
+    in_quiet_hours: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Factory route: Sanding cannot push speech, so dispatch and playback stay 'none' (ADR 0001).
+    dispatch_state: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
+    playback_state: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class AuditEvent(Base):
+    """Redacted audit trail: no secrets, prompts, transcripts or reminder text."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[uuid.UUID] = _id()
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("owners.id", ondelete="SET NULL"), index=True)
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("workspaces.id", ondelete="SET NULL"))
+    actor: Mapped[str] = mapped_column(String(32), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    target_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    detail: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+class Heartbeat(Base):
+    """Liveness of background processes (worker, MCP connector)."""
+
+    __tablename__ = "heartbeats"
+
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    beat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    info: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)

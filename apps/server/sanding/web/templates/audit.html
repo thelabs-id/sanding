@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Audit{% endblock %}
+{% block content %}
+<h1>Audit</h1>
+<p class="muted">The latest 100 events. Records contain no reminder text, transcripts or credentials.</p>
+<section class="card">
+  <table>
+    <tr><th>Time</th><th>Actor</th><th>Action</th><th>Outcome</th><th>Detail</th></tr>
+    {% for e in events %}
+    <tr>
+      <td>{{ label(e.at, owner.timezone) }}</td><td>{{ e.actor }}</td><td>{{ e.action }}</td>
+      <td><span class="tag {{ e.outcome }}">{{ e.outcome }}</span></td>
+      <td class="small">{% for k, v in e.detail.items() %}{{ k }}={{ v }} {% endfor %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</section>
+{% endblock %}

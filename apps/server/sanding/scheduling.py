@@ -1,0 +1,122 @@
+"""Reminder scheduling rules: deterministic, inference-free and idempotent (PRO-01, TASK-01)."""
+
+import uuid
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from .models import Owner, Reminder, ReminderOccurrence
+
+OCCURRENCE_NAMESPACE = uuid.UUID("5a2c1f3e-8d4b-4c6e-9f1a-53414e44494e")
+ONE_OFF_EXPIRY = timedelta(hours=12)
+MAX_CATCH_UP = 1000
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def occurrence_id(reminder_id: uuid.UUID, scheduled_at: datetime) -> uuid.UUID:
+    """Stable id from the reminder id and the scheduled UTC instant."""
+    instant = scheduled_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return uuid.uuid5(OCCURRENCE_NAMESPACE, f"{reminder_id}:{instant}")
+
+
+def next_after(scheduled_at: datetime, recurrence: str, tz_name: str) -> datetime | None:
+    """Next occurrence, keeping the same local wall-clock time in the reminder's timezone."""
+    if recurrence == "none":
+        return None
+    tz = ZoneInfo(tz_name)
+    local = scheduled_at.astimezone(tz)
+    step = {"daily": 1, "weekdays": 1, "weekly": 7}[recurrence]
+    candidate = local.date() + timedelta(days=step)
+    if recurrence == "weekdays":
+        while candidate.weekday() >= 5:
+            candidate += timedelta(days=1)
+    wall = datetime.combine(candidate, local.timetz().replace(tzinfo=None), tzinfo=tz)
+    return wall.astimezone(timezone.utc)
+
+
+def expiry_for(scheduled_at: datetime, following: datetime | None) -> datetime:
+    """An occurrence stays current for 12 hours, or until the next one if that is sooner."""
+    limit = scheduled_at + ONE_OFF_EXPIRY
+    return min(limit, following) if following else limit
+
+
+def in_quiet_hours(moment: datetime, tz_name: str, start: time, end: time) -> bool:
+    local = moment.astimezone(ZoneInfo(tz_name)).time()
+    if start == end:
+        return False
+    if start < end:
+        return start <= local < end
+    return local >= start or local < end
+
+
+def record_due(session: Session, now: datetime | None = None, limit: int = 100) -> int:
+    """Record every due occurrence once. Safe to run concurrently and repeatedly."""
+    now = now or utcnow()
+    reminders = session.scalars(
+        select(Reminder)
+        .where(Reminder.status == "active", Reminder.next_due_at.is_not(None), Reminder.next_due_at <= now)
+        .order_by(Reminder.next_due_at)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    ).all()
+    recorded = 0
+    for reminder in reminders:
+        owner = session.get(Owner, reminder.owner_id)
+        scheduled = reminder.next_due_at
+        for _ in range(MAX_CATCH_UP):
+            following = next_after(scheduled, reminder.recurrence, reminder.timezone)
+            expires = expiry_for(scheduled, following)
+            result = session.execute(
+                insert(ReminderOccurrence)
+                .values(
+                    id=occurrence_id(reminder.id, scheduled),
+                    reminder_id=reminder.id,
+                    owner_id=reminder.owner_id,
+                    workspace_id=reminder.workspace_id,
+                    scheduled_at=scheduled,
+                    recorded_at=now,
+                    expires_at=expires,
+                    state="due" if expires > now else "expired",
+                    in_quiet_hours=in_quiet_hours(scheduled, owner.timezone, owner.quiet_start, owner.quiet_end),
+                )
+                .on_conflict_do_nothing(index_elements=["id"])
+                .returning(ReminderOccurrence.id)
+            )
+            recorded += len(result.all())
+            if following is None or following > now:
+                break
+            scheduled = following
+        reminder.next_due_at = following
+        if following is None:
+            reminder.status = "completed"
+    return recorded
+
+
+def expire_stale(session: Session, now: datetime | None = None) -> int:
+    now = now or utcnow()
+    result = session.execute(
+        update(ReminderOccurrence)
+        .where(ReminderOccurrence.state == "due", ReminderOccurrence.expires_at <= now)
+        .values(state="expired")
+        .returning(ReminderOccurrence.id)
+    )
+    return len(result.all())
+
+
+def cancel_pending(session: Session, reminder: Reminder) -> int:
+    """Cancelling a reminder cancels its pending occurrences."""
+    reminder.status = "cancelled"
+    reminder.next_due_at = None
+    result = session.execute(
+        update(ReminderOccurrence)
+        .where(ReminderOccurrence.reminder_id == reminder.id, ReminderOccurrence.state == "due")
+        .values(state="cancelled")
+        .returning(ReminderOccurrence.id)
+    )
+    return len(result.all())

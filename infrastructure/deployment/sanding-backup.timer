@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Sanding backup nightly at 02:00 WIB
+
+[Timer]
+OnCalendar=*-*-* 19:00:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

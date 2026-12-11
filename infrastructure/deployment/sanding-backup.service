@@ -1,0 +1,8 @@
+[Unit]
+Description=Sanding nightly PostgreSQL backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sanding/app/infrastructure/backup/sanding-backup.sh

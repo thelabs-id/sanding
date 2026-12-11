@@ -1,0 +1,21 @@
+{
+	acme_ca https://acme-v02.api.letsencrypt.org/directory
+}
+
+sanding.thelabs.id {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	# R0 direct voice bench, kept for comparison (ADR 0001).
+	handle /xiaozhi/* {
+		reverse_proxy 127.0.0.1:8765
+	}
+
+	# R1 console and API.
+	handle {
+		reverse_proxy 127.0.0.1:8000
+	}
+}

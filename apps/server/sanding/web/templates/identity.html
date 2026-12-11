@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Identity{% endblock %}
+{% block content %}
+<h1>Identity</h1>
+<p class="muted">Presentation preferences for your companion. They never grant permissions. On the factory voice route, the vendor agent's own voice and persona settings still apply on the robot.</p>
+<section class="card">
+  <h2>Version {{ profile.version }}</h2>
+  <form method="post" action="/identity" class="form-grid">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Name <input name="name" maxlength="64" required value="{{ profile.name }}"></label>
+    <label>Language
+      <select name="locale">
+        <option value="en" {% if profile.locale == 'en' %}selected{% endif %}>English</option>
+        <option value="id" {% if profile.locale == 'id' %}selected{% endif %}>Bahasa Indonesia</option>
+      </select>
+    </label>
+    <label>Voice reference <input name="voice_ref" maxlength="128" value="{{ profile.voice_ref }}"></label>
+    <label>Tone <input name="tone" maxlength="64" value="{{ profile.tone }}"></label>
+    {% for field in ['humor','curiosity','formality','verbosity','proactivity'] %}
+    <label>{{ field|capitalize }} ({{ profile[field] }}) <input type="range" name="{{ field }}" min="0" max="100" value="{{ profile[field] }}"></label>
+    {% endfor %}
+    <label class="wide">Change note <input name="note" maxlength="200" placeholder="Why this change"></label>
+    <div class="wide actions"><button>Save as new version</button></div>
+  </form>
+</section>
+<section class="card">
+  <h2>History</h2>
+  <table>
+    <tr><th>Version</th><th>Name</th><th>Language</th><th>Saved</th><th>Note</th><th></th></tr>
+    {% for p in history %}
+    <tr>
+      <td>{{ p.version }}</td><td>{{ p.name }}</td><td>{{ p.locale }}</td><td>{{ label(p.created_at, owner.timezone) }}</td><td>{{ p.note }}</td>
+      <td>{% if p.version != profile.version %}
+        <form method="post" action="/identity/rollback/{{ p.version }}" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Restore</button>
+        </form>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</section>
+{% endblock %}

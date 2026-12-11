@@ -1,0 +1,37 @@
+[project]
+name = "sanding"
+version = "0.1.0"
+description = "Sanding R1 runtime: API, console, worker and MCP tools"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "sqlalchemy>=2.0.36",
+  "psycopg[binary]>=3.2",
+  "alembic>=1.14",
+  "jinja2>=3.1",
+  "python-multipart>=0.0.18",
+  "itsdangerous>=2.2",
+  "argon2-cffi>=23.1",
+  "pyotp>=2.9",
+  "cryptography>=44",
+  "mcp>=1.20,<2",
+  "websockets>=15",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.3", "httpx>=0.28"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["sanding*"]
+
+[tool.setuptools.package-data]
+sanding = ["web/templates/*.html", "web/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

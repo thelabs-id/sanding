@@ -1,0 +1,75 @@
+# Sanding R1 runtime on a single VPS (ARCHITECTURE.md §10).
+# Secrets live outside the repository in /etc/sanding/*.env (see docs/DEPLOYMENT.md).
+# Only the API is published, on loopback, behind the host's Caddy reverse proxy.
+
+x-app: &app
+  image: sanding-server:local
+  env_file: /etc/sanding/app.env
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: journald
+    options: { tag: "sanding-{{.Name}}" }
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    env_file: /etc/sanding/postgres.env
+    environment:
+      POSTGRES_DB: sanding
+      POSTGRES_USER: sanding
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sanding -d sanding"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    shm_size: 128mb
+    mem_limit: 512m
+    logging:
+      driver: journald
+      options: { tag: "sanding-{{.Name}}" }
+
+  migrate:
+    <<: *app
+    build: apps/server
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:8000:8000"
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "sanding.worker"]
+    mem_limit: 256m
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  mcp:
+    <<: *app
+    command: ["python", "-m", "sanding.mcp_connector"]
+    env_file: [/etc/sanding/app.env, /etc/sanding/mcp.env]
+    mem_limit: 256m
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+volumes:
+  pgdata:
