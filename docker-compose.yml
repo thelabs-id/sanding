@@ -41,6 +41,12 @@ services:
     build: apps/server
     command: ["alembic", "upgrade", "head"]
     restart: "no"
+    volumes:  # read by post-restore; must already exist (docs/DEPLOYMENT.md), never created as root
+      - type: bind
+        source: ${SANDING_LEDGER_DIR:-/var/lib/sanding/ledger}
+        target: /var/lib/sanding/ledger
+        read_only: true
+        bind: { create_host_path: false }
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -48,6 +54,11 @@ services:
     <<: *app
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:  # memory deletion ledger, kept outside the database (docs/MEMORY.md)
+      - type: bind
+        source: ${SANDING_LEDGER_DIR:-/var/lib/sanding/ledger}
+        target: /var/lib/sanding/ledger
+        bind: { create_host_path: false }
     mem_limit: 384m
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]

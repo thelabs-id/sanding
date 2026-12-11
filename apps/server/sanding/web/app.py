@@ -18,7 +18,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, text
 from starlette.middleware.sessions import SessionMiddleware
 
-from .. import security, services
+from .. import memory, security, services
 from ..config import settings
 from ..db import session_factory
 from ..models import Heartbeat, Owner
@@ -30,7 +30,7 @@ mimetypes.add_type("font/woff2", ".woff2")
 templates = Jinja2Templates(directory=HERE / "templates")
 templates.env.globals.update(label=label, input_value=input_value, clock=clock, day=day, when=when, zone=zone,
                              phrase=phrase, edit_value=edit_value)
-NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/identity", "Companion"), ("/settings", "Settings"),
+NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/memory", "Memory"), ("/identity", "Companion"), ("/settings", "Settings"),
        ("/audit", "Audit"))
 RECURRENCE_TEXT = {"none": "Once", "daily": "Every day", "weekdays": "Weekdays", "weekly": "Every week"}
 templates.env.globals.update(NAV=NAV, RECURRENCE_TEXT=RECURRENCE_TEXT)
@@ -201,7 +201,8 @@ def readyz(session=Depends(db)):
         return JSONResponse({"status": "unavailable"}, status_code=503)
     worker = session.get(Heartbeat, "worker")
     fresh = bool(worker and utcnow() - worker.beat_at < timedelta(minutes=2))
-    return {"status": "ok", "worker": "ok" if fresh else "stale"}
+    return {"status": "ok", "worker": "ok" if fresh else "stale",
+            "ledger": "ok" if memory.ledger_writable() else "unwritable"}
 
 
 # --- Authentication --------------------------------------------------------------
@@ -310,6 +311,7 @@ def dashboard(request: Request, owner=Depends(current_owner), session=Depends(db
                 recent=recent, connector=connector, connector_fresh=connector_fresh, worker=worker,
                 worker_fresh=bool(worker and now - worker.beat_at < timedelta(minutes=2)),
                 last_tool=services.last_audit(session, owner, "tool.sanding_reminders"),
+                memory_pending=memory.count_pending(session, owner),
                 profile=services.active_profile(session, owner), dateline=dateline(now, owner.timezone),
                 part_of_day=part_of_day(now, owner.timezone), ribbon=day_ribbon(owner, now, marks),
                 quiet_now=in_quiet_hours(now, owner.timezone, owner.quiet_start, owner.quiet_end))
@@ -442,7 +444,8 @@ def settings_page(request: Request, owner=Depends(current_owner)):
 
 @app.post("/settings")
 def save_settings(request: Request, timezone: str = Form(""), quiet_start: str = Form(""), quiet_end: str = Form(""),
-                  robot_reminder_access: str = Form(""), robot_terms_reviewed: str = Form(""), csrf: str = Form(""),
+                  robot_reminder_access: str = Form(""), robot_terms_reviewed: str = Form(""),
+                  robot_memory_access: str = Form(""), robot_memory_terms_reviewed: str = Form(""), csrf: str = Form(""),
                   owner=Depends(current_owner), session=Depends(db)):
     check_csrf(request, csrf)
     try:  # validate everything before changing anything
@@ -451,23 +454,107 @@ def save_settings(request: Request, timezone: str = Form(""), quiet_start: str =
     except ValueError as error:
         flash(request, f"Settings not saved: {error}", "error")
         return back("/settings")
-    access = robot_reminder_access == "on"
-    if access and not owner.robot_access_approved_at and robot_terms_reviewed != "on":
+    access, memory_access = robot_reminder_access == "on", robot_memory_access == "on"
+    if (access and not owner.robot_access_approved_at and robot_terms_reviewed != "on") or (
+            memory_access and not owner.robot_memory_approved_at and robot_memory_terms_reviewed != "on"):
         flash(request, "Settings not saved: confirm that you reviewed the vendor's data terms before turning on "
                        "robot access.", "error")
         return back("/settings")
     changed = access != owner.robot_reminder_access
+    memory_changed = memory_access != owner.robot_memory_access
     owner.timezone, owner.quiet_start, owner.quiet_end = new_timezone, new_start, new_end
-    owner.robot_reminder_access = access
-    if access and not owner.robot_access_approved_at:
-        owner.robot_access_approved_at = utcnow()
-    elif not access:
-        owner.robot_access_approved_at = None  # turning it back on needs a fresh confirmation
+    owner.robot_reminder_access, owner.robot_memory_access = access, memory_access
+    now = utcnow()
+    # Each approval is separate; turning access off withdraws it, so turning back on needs a fresh confirmation.
+    owner.robot_access_approved_at = (owner.robot_access_approved_at or now) if access else None
+    owner.robot_memory_approved_at = (owner.robot_memory_approved_at or now) if memory_access else None
     services.audit(session, actor="owner", action="settings.update", owner_id=owner.id, timezone=new_timezone,
                    quiet_start=new_start.isoformat(), quiet_end=new_end.isoformat(),
-                   robot_reminder_access=access, robot_access_changed=changed)
+                   robot_reminder_access=access, robot_access_changed=changed,
+                   robot_memory_access=memory_access, robot_memory_access_changed=memory_changed)
     flash(request, "Settings saved.")
     return back("/settings")
+
+
+# --- Memory (MEM-01, MEM-02) -----------------------------------------------------
+
+def _memory_page(request, session, owner, editing=None, query=""):
+    pending, active = memory.list_memories(session, owner, query)
+    return page(request, "memory.html", owner=owner, pending=pending, active=active, editing=editing, query=query,
+                ledger_ok=memory.ledger_writable())
+
+
+@app.get("/memory", response_class=HTMLResponse)
+def memory_list(request: Request, q: str = "", owner=Depends(current_owner), session=Depends(db)):
+    return _memory_page(request, session, owner, query=q[:100])
+
+
+@app.post("/memory")
+def memory_create(request: Request, text: str = Form(""), private: str = Form(""), csrf: str = Form(""),
+                  owner=Depends(current_owner), session=Depends(db)):
+    check_csrf(request, csrf)
+    try:
+        _, created = memory.create_memory(session, owner, text, robot_visible=private != "on")
+    except (ValueError, memory.LedgerUnavailable) as error:
+        session.rollback()  # a failed change must not be committed by the request
+        flash(request, str(error), "error")
+        return back("/memory")
+    flash(request, "Remembered." if created else "That was already remembered; it's confirmed now.")
+    return back("/memory")
+
+
+@app.get("/memory/{memory_id}", response_class=HTMLResponse)
+def memory_edit_form(request: Request, memory_id: str, owner=Depends(current_owner), session=Depends(db)):
+    try:
+        editing = memory.get_memory(session, owner, memory_id)
+    except services.NotFound:
+        raise HTTPException(404, "Memory not found.")
+    return _memory_page(request, session, owner, editing=editing)
+
+
+@app.post("/memory/{memory_id}")
+def memory_edit(request: Request, memory_id: str, text: str = Form(""), private: str = Form(""),
+                version: str = Form(""), csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db)):
+    check_csrf(request, csrf)
+    try:
+        memory.update_memory(session, owner, memory_id, text, robot_visible=private != "on",
+                             expected_version=int(version) if version.isdigit() else -1)
+    except services.NotFound:
+        raise HTTPException(404, "Memory not found.")
+    except (ValueError, memory.LedgerUnavailable) as error:
+        session.rollback()  # e.g. the row was flushed but its ledger entry could not be written
+        flash(request, str(error), "error")
+        return back(f"/memory/{memory_id}")
+    flash(request, "Saved.")
+    return back("/memory")
+
+
+@app.post("/memory/{memory_id}/confirm")
+def memory_confirm(request: Request, memory_id: str, csrf: str = Form(""), owner=Depends(current_owner),
+                   session=Depends(db)):
+    check_csrf(request, csrf)
+    try:
+        memory.confirm_memory(session, owner, memory_id)
+    except services.NotFound:
+        raise HTTPException(404, "Memory not found.")
+    flash(request, "Confirmed. The robot can use it now." if owner.robot_memory_access else "Confirmed.")
+    return back("/memory")
+
+
+@app.post("/memory/{memory_id}/delete")
+def memory_delete(request: Request, memory_id: str, csrf: str = Form(""), owner=Depends(current_owner),
+                  session=Depends(db)):
+    check_csrf(request, csrf)
+    try:
+        memory.delete_memory(session, owner, memory_id)
+    except services.NotFound:
+        raise HTTPException(404, "Memory not found.")
+    except memory.LedgerUnavailable as error:
+        session.rollback()
+        flash(request, str(error), "error")
+        return back("/memory")
+    flash(request, "Deleted. It stays deleted even if an older backup is restored.")
+    return back("/memory")
 
 
 @app.get("/audit", response_class=HTMLResponse)

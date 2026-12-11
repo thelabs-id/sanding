@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}Memory{% endblock %}
+{% block content %}
+{% set tz = owner.timezone %}
+<header class="page-head">
+  <div>
+    <h1>Memory</h1>
+    <p class="lead">Preferences Sanding keeps about you, on your server. Correct or delete any of them; a deletion holds even if an older backup is restored.</p>
+  </div>
+</header>
+{% if not ledger_ok %}
+<p class="callout warn" role="status">The deletion ledger on the server is not writable, so edits and deletions are refused until it is fixed. See docs/DEPLOYMENT.md.</p>
+{% endif %}
+
+<div class="split">
+  <section class="composer" aria-labelledby="composer-h">
+    <h2 id="composer-h">{% if editing %}Correct preference{% else %}New preference{% endif %}</h2>
+    <form method="post" action="{% if editing %}/memory/{{ editing.id }}{% else %}/memory{% endif %}" class="form-stack">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% if editing %}<input type="hidden" name="version" value="{{ editing.version }}">{% endif %}
+      <label>Preference <span class="hint">One sentence about you, in your words. No passwords, codes or account numbers.</span>
+        <textarea name="text" maxlength="280" rows="3" required placeholder="I take my coffee without sugar">{{ editing.text if editing else '' }}</textarea>
+      </label>
+      <fieldset class="fieldset">
+        <legend>Robot</legend>
+        <label class="check"><input type="checkbox" name="private" {% if editing and not editing.robot_visible %}checked{% endif %}>
+          <span>Keep private from the robot<span class="hint">Never leaves this server.</span></span></label>
+      </fieldset>
+      <div class="actions">
+        <button>{% if editing %}{% if editing.status == 'candidate' %}Save and confirm{% else %}Save correction{% endif %}{% else %}Remember{% endif %}</button>
+        {% if editing %}<a class="btn quiet" href="/memory">Discard</a>{% endif %}
+      </div>
+      {% if editing %}<p class="meta">Version {{ editing.version }} · {{ 'from the robot' if editing.source_type == 'robot' else 'added here' }} {{ phrase(editing.created_at, tz) }}. A correction replaces the old wording; no copy of it is kept.</p>{% endif %}
+    </form>
+  </section>
+
+  <div>
+    {% if pending %}
+    <section aria-labelledby="pending-h" class="pending">
+      <div class="section-title"><h2 id="pending-h">Waiting for you</h2><span class="count">{{ pending|length }}</span></div>
+      <p class="meta">Not used anywhere until you confirm.</p>
+      {% for m in pending %}
+      <div class="list-row{% if editing and editing.id == m.id %} editing{% endif %}">
+        <div>
+          <div class="title">{{ m.text }}</div>
+          <div class="sub">
+            <span>{% if m.review_reason == 'restore' %}Restored from a backup; it may have been changed or deleted since. Check it{% else %}Suggested by the robot{% endif %}</span>
+            <span class="time">{{ when(m.created_at, tz) }}</span>
+            {% if not m.robot_visible %}<span class="flag private">private</span>{% endif %}
+          </div>
+        </div>
+        <div class="row-actions">
+          <form method="post" action="/memory/{{ m.id }}/confirm" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Confirm</button></form>
+          <a href="/memory/{{ m.id }}">Edit</a>
+          <details class="confirm">
+            <summary>Discard</summary>
+            <div class="confirm-box">
+              <p>Discard “{{ m.text|truncate(40) }}”? This can't be undone.</p>
+              <form method="post" action="/memory/{{ m.id }}/delete" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="danger small">Discard</button></form>
+            </div>
+          </details>
+        </div>
+      </div>
+      {% endfor %}
+    </section>
+    {% endif %}
+
+    <section aria-labelledby="list-h">
+      <div class="section-title"><h2 id="list-h">Remembered</h2><span class="count">{{ active|length }}</span></div>
+      <form method="get" action="/memory" class="search" role="search">
+        <label class="visually-hidden" for="q">Search memory</label>
+        <input id="q" name="q" type="search" maxlength="100" placeholder="Search, e.g. coffee" value="{{ query }}">
+        <button class="quiet small">Search</button>{% if query %} <a href="/memory">Clear</a>{% endif %}
+      </form>
+      {% for m in active %}
+      <div class="list-row{% if editing and editing.id == m.id %} editing{% endif %}">
+        <div>
+          <div class="title">{{ m.text }}</div>
+          <div class="sub">
+            <span>{{ 'From the robot' if m.source_type == 'robot' else 'Added here' }}</span>
+            <span>Confirmed <span class="time">{{ when(m.confirmed_at or m.updated_at, tz) }}</span></span>
+            {% if m.version > 1 %}<span>corrected</span>{% endif %}
+            {% if not m.robot_visible %}<span class="flag private">private</span>{% endif %}
+          </div>
+        </div>
+        <div class="row-actions">
+          <a href="/memory/{{ m.id }}">Edit</a>
+          <details class="confirm">
+            <summary>Delete</summary>
+            <div class="confirm-box">
+              <p>Delete “{{ m.text|truncate(40) }}”? It is removed now and stays removed after a restore.</p>
+              <form method="post" action="/memory/{{ m.id }}/delete" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="danger small">Delete</button></form>
+            </div>
+          </details>
+        </div>
+      </div>
+      {% else %}
+      <p class="empty">{% if query %}Nothing matches “{{ query }}”.{% else %}Nothing remembered yet. Add a preference here, or ask the robot to remember one.{% endif %}</p>
+      {% endfor %}
+    </section>
+  </div>
+</div>
+{% endblock %}

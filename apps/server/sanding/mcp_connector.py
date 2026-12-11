@@ -166,8 +166,10 @@ async def run(endpoint: str, command: list[str], stop: asyncio.Event) -> None:
                 log.warning("access point session ended")
             backoff = 1
         except Exception as error:
-            # websockets errors can quote the URL; the handler filter redacts the endpoint.
-            log.warning("access point session failed: %s: %s", type(error).__name__, error)
+            # Never log the error text: it can quote the URL or a vendor-supplied close reason.
+            code = getattr(getattr(error, "rcvd", None), "code", None)
+            log.warning("access point session failed: %s%s", type(error).__name__,
+                        f" (close code {code})" if code is not None else "")
         await asyncio.to_thread(report, False, since=utcnow().isoformat(timespec="seconds"))
         if stop.is_set():
             break

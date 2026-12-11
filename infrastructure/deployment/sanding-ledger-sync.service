@@ -1,0 +1,13 @@
+[Unit]
+Description=Encrypted offsite copy of the Sanding memory deletion ledger
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sanding/app/infrastructure/backup/sanding-ledger-sync.sh
+# Retry transient upload failures; not missing setup (2) or no offsite remote yet (3).
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2 3

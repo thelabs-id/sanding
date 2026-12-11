@@ -1,0 +1,9 @@
+[Unit]
+Description=Copy the Sanding memory deletion ledger offsite when it changes
+
+[Path]
+PathModified=/var/lib/sanding/ledger/memory-ledger.jsonl
+Unit=sanding-ledger-sync.service
+
+[Install]
+WantedBy=multi-user.target

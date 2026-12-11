@@ -34,6 +34,14 @@ def clean_db():
     yield
 
 
+@pytest.fixture(autouse=True)
+def ledger(tmp_path, monkeypatch):
+    path = tmp_path / "memory-ledger.jsonl"
+    path.touch()
+    monkeypatch.setenv("SANDING_LEDGER_PATH", str(path))
+    return path
+
+
 @pytest.fixture
 def session():
     s = session_factory()()
@@ -48,11 +56,14 @@ TOTP_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
 PASSWORD = "correct horse battery staple"
 
 
-def make_owner(session, username="owner", tz="Asia/Jakarta", robot_access=False):
+def make_owner(session, username="owner", tz="Asia/Jakarta", robot_access=False, memory_access=False):
     owner = services.create_owner(session, username, security.hash_password(PASSWORD),
                                   security.encrypt_secret(TOTP_SECRET), tz)
     if robot_access:
         owner.robot_reminder_access = True
         owner.robot_access_approved_at = scheduling.utcnow()
+    if memory_access:
+        owner.robot_memory_access = True
+        owner.robot_memory_approved_at = scheduling.utcnow()
     session.commit()
     return owner

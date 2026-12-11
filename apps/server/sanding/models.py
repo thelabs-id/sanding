@@ -4,8 +4,9 @@ import uuid
 from datetime import datetime, time
 
 from sqlalchemy import (
-    Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text, Time, UniqueConstraint, func,
+    Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, Time, UniqueConstraint, func,
 )
+from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -40,6 +41,9 @@ class Owner(Base):
     robot_reminder_access: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # When the owner confirmed reviewing the vendor's data terms before enabling robot access (SECURITY.md).
     robot_access_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Separate consent for preferences: reminder approval does not cover memory (SECURITY.md, CAP-01).
+    robot_memory_access: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    robot_memory_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Bumped on logout, password change and MFA reset; sessions carrying an older epoch are rejected.
     session_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     failed_logins: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -135,6 +139,39 @@ class ReminderOccurrence(Base):
     dispatch_state: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     playback_state: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class Memory(Base):
+    """Owner memory (MEMORY.md). R1 keeps explicit preferences only (MEM-01).
+
+    Status 'candidate' means waiting for the owner: proposed by the robot, or flagged after a restore
+    because the ledger shows a newer edit. Only 'active' memories are ever retrieved. The text never
+    goes to audit events or logs.
+    """
+
+    __tablename__ = "memories"
+    __table_args__ = (
+        CheckConstraint("kind in ('preference')", name="kind_known"),
+        CheckConstraint("status in ('candidate', 'active')", name="status_known"),
+        CheckConstraint("source_type in ('console', 'robot')", name="source_known"),
+        Index("uq_memories_owner_text", "owner_id", "workspace_id", func.lower(sa_text("text")), unique=True),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), default="preference", nullable=False)
+    text: Mapped[str] = mapped_column(String(280), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    review_reason: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    robot_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # Random id of the latest edit, recorded in the deletion ledger; never reused (MEMORY.md).
+    revision: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), default=uuid.uuid4, nullable=False)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 

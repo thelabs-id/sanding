@@ -87,6 +87,10 @@
         <div><dt>Reminder access</dt><dd>
           {% if owner.robot_reminder_access and owner.robot_access_approved_at %}<span class="status ok">On</span>{% if quiet_now %} <span class="status quiet">quiet hours</span>{% endif %}
           {% else %}<span class="status">Off</span> · <a href="/settings#robot">Turn on</a>{% endif %}</dd></div>
+        <div><dt>Memory access</dt><dd>
+          {% if owner.robot_memory_access and owner.robot_memory_approved_at %}<span class="status ok">On</span>
+          {% else %}<span class="status">Off</span> · <a href="/settings#robot-memory">Turn on</a>{% endif %}
+          {% if memory_pending %} · <a href="/memory">{{ memory_pending }} to review</a>{% endif %}</dd></div>
         <div><dt>Last asked</dt><dd>{% if last_tool %}{{ when(last_tool.at, tz, now) }} <span class="tag {{ last_tool.outcome }}">{{ last_tool.outcome }}</span>{% else %}<span class="muted">Not yet</span>{% endif %}</dd></div>
       </dl>
       <p class="note">On the factory voice route the robot speaks only when you ask. Ask it “What are my reminders?”</p>
