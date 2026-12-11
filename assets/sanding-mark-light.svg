@@ -1,0 +1,8 @@
+<svg viewBox="0 0 64 64" width="72" height="72" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Sanding">
+  <path d="M14 50 L50 50" stroke="#191613" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+  <path d="M24 50 L24 18" stroke="#191613" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+  <circle cx="24" cy="18" r="3.75" fill="#191613" />
+  <path d="M24 32 L36 32" stroke="#191613" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+  <path d="M42 50 L42 38" stroke="#191613" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+  <circle cx="42" cy="32" r="5.5" fill="#3B8258" />
+</svg>

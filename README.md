@@ -1,7 +1,246 @@
-# Sanding
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sanding-mark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/sanding-mark-light.svg">
+    <img alt="Sanding" src="assets/sanding-mark-light.svg" width="72" height="72">
+  </picture>
+</p>
 
-Sanding is a project to build an open, persistent AI companion for everyday life and work, with M5Stack StackChan as its first device. The long-term design includes proactive assistance and authorized delegation. The runtime is designed to run on a self-hosted VPS with cloud AI providers.
+<h1 align="center">Sanding</h1>
 
-R0 showed that the factory StackChan voice setup can call a read-only Sanding tool on the VPS. The owner selected that route for the R1 pilot ([ADR 0001](docs/adr/0001-pilot-voice-route.md)). See the [factory voice experiment](docs/FACTORY-VOICE-MCP.md), [hardware bench log](docs/R0-HARDWARE-FEASIBILITY.md), and [roadmap](docs/ROADMAP.md).
+<p align="center">
+  <b>Intelligence by your side.</b><br>
+  An open, persistent AI companion for everyday life and work. It runs on a
+  server you own and talks to you through a small robot on your desk.
+</p>
 
-The R1 runtime (console, reminders, worker and robot tools) lives in [`apps/server`](apps/server) and is deployed with Docker Compose. See [DEPLOYMENT.md](docs/DEPLOYMENT.md).
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-3B8258"></a>
+  <img alt="Stage: R1 pilot in development" src="https://img.shields.io/badge/stage-R1%20pilot%20in%20development-B7791F">
+  <img alt="First device: M5Stack StackChan K151" src="https://img.shields.io/badge/first%20device-StackChan%20K151-555">
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-555">
+</p>
+
+<p align="center">
+  <a href="#what-sanding-is">What it is</a> ·
+  <a href="#where-it-stands">Where it stands</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#run-it">Run it</a> ·
+  <a href="#privacy-and-security">Privacy</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+<p align="center">
+  <sub>by <a href="https://thelabs.id">theLabs</a></sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sanding-desk-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="assets/sanding-desk-light.webp">
+    <img alt="Ink drawing of a small cube-headed desk robot on a wooden desk in morning light, beside an open notebook and a mug of coffee." src="assets/sanding-desk-light.webp" width="100%">
+  </picture>
+  <br>
+  <sub>Illustration of the intended experience, not a photo of the current build.</sub>
+</p>
+
+> [!IMPORTANT]
+> **Sanding is in development.** It is a single-owner personal pilot. It is not
+> yet ready for anyone else to install and live with. This page separates what
+> is built and tested from what is only designed.
+
+---
+
+## What Sanding is
+
+Most assistants forget you when the session ends. They live inside one app and
+one model. Sanding keeps a single identity that lasts: its name, its
+preferences and the commitments you give it live in its own database on your
+VPS. The robot is an endpoint, not the product. You can unplug it, switch AI
+providers or turn your PC off, and the companion and its schedule keep going.
+
+The design brings three roles together in **one identity with one memory**.
+They are not separate personas.
+
+| Role | What it gives you | Example |
+|---|---|---|
+| **Companion** | Familiarity and continuity | Remembers your preferences and follows up on earlier conversations. |
+| **Assistant** | Practical daily support | Prepares your day and reminds you of commitments. |
+| **Agent** | Initiative you have authorized | Takes on research, tracks it and reports back. |
+
+Sanding says it is an AI. Its expressions show interaction state, not feelings.
+It is designed not to encourage emotional dependency.
+See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
+
+> **The name.** *Sanding* is the side of something, the place right next to it.
+> To *bersanding* is to sit side by side. Sanding is meant to keep that place:
+> beside you, with a memory of its own, not inside a chat window you have to
+> open.
+
+## Where it stands
+
+| Release | Scope | Status |
+|---|---|---|
+| **R0** | Feasibility spike on real hardware | ✅ Closed. Pilot route chosen in [ADR 0001](docs/adr/0001-pilot-voice-route.md). |
+| **R1** | Talking companion: personal pilot | 🟡 Foundation built and deployed. Device checks and pilot still open. |
+| **R2** | Working companion: first useful read-only capability | ⬜ Planned |
+| **R3** | Proactive companion: briefings, delegation, adaptation | ⬜ Planned |
+
+### Built and tested
+
+- **Owner console.** FastAPI and server-rendered pages. Password plus TOTP
+  sign-in, lockout after five failed steps, and an audit log.
+- **Durable reminders.** The VPS worker is the only scheduler. Each due
+  occurrence gets a stable ID and is recorded exactly once, with the robot
+  unplugged and no PC running.
+- **Versioned identity settings**, editable in the console.
+- **`sanding_reminders` robot tool.** A read-only MCP tool. It stays off until
+  the owner enables **Settings → Robot access**. It returns titles and times
+  only, never notes, and every call is audited.
+- **Operations.** Docker Compose on one VPS, nightly checksummed backups and a
+  scripted restore drill.
+
+### Measured in R0
+
+| Check | Result |
+|---|---|
+| Factory voice + Sanding MCP tool, English | ✅ Five logged calls returned the current VPS value, and the robot spoke it |
+| Same route, Indonesian request | ❌ Tool call worked, but the reply came back in English |
+| Direct VPS voice route, server-side | ❌ 5.6–14.3 s from end of speech to first reply audio, against a 5 s target |
+| Touch, microphone, speaker, servo, close-range wake word | ✅ Owner-observed on firmware v1.6.2 |
+| Local stop, mute and reconnect on the pilot route | ⬜ Not yet tested |
+
+Every row comes from the [hardware bench log](docs/R0-HARDWARE-FEASIBILITY.md)
+and the [factory voice experiment](docs/FACTORY-VOICE-MCP.md).
+
+### Known limits
+
+- On the pilot route, the vendor's agent runs the conversation, persona and
+  voice. Sanding cannot yet make the robot speak first. Reminders come due on
+  the VPS, and the robot reads them out when you ask.
+- Backups currently stay on the same VPS. Encrypted offsite copies are still
+  open.
+- Indonesian replies, local controls and timed latency still need verifying on
+  the pilot route.
+
+## How it works
+
+For the R1 pilot, the robot keeps its factory XiaoZhi pairing. A connector on
+your VPS dials out to the vendor's MCP access point and offers Sanding's tools.
+Sanding stays the source of truth for identity, reminders, policy and audit.
+
+```mermaid
+flowchart LR
+  R[StackChan K151<br/>factory firmware] <-->|voice| X[XiaoZhi agent<br/>vendor cloud]
+  subgraph VPS[Your VPS · Docker Compose]
+    M[mcp connector] --> DB[(PostgreSQL)]
+    A[api · console] --> DB
+    W[worker · scheduler] --> DB
+  end
+  M -->|outbound WSS · MCP tools| X
+  O[You, in a browser] -->|HTTPS via Caddy| A
+```
+
+| Service | Role | Exposure |
+|---|---|---|
+| `postgres` | PostgreSQL 17, the single source of truth | Compose network only |
+| `migrate` | Runs `alembic upgrade head`, then exits | none |
+| `api` | Owner console and health checks | `127.0.0.1:8000`, behind Caddy |
+| `worker` | Reminder scheduler | none |
+| `mcp` | Outbound connector that serves `sanding_reminders` | outbound WSS only |
+
+App containers run as a non-root user with a read-only root filesystem, no
+added capabilities and memory limits.
+
+The direct route is still kept for comparison. In it, the robot streams audio
+to Sanding, which runs speech and models itself. The longer-term design
+(device gateway, AI gateway, memory, capability policy) is in
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+### Repository layout
+
+```text
+apps/server/            R1 runtime: FastAPI console, worker, MCP connector, CLI
+  sanding/              application package
+  migrations/           Alembic migrations
+  tests/                pytest suite (needs PostgreSQL)
+infrastructure/
+  backup/               backup and restore-drill scripts
+  deployment/           Caddyfile, systemd backup unit and timer
+r0/                     R0 spike tools: voice bench, device bridge, synthetic tool
+docs/                   specifications, bench log, deployment guide, ADRs
+docker-compose.yml      single-VPS stack
+```
+
+## Run it
+
+Sanding targets **one Ubuntu VPS with Docker Compose**. It needs no GPU and no
+local PC. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) is the full runbook: secrets,
+Caddy, backups, restore and rollback.
+
+```sh
+# on the VPS, from a clean export of a release commit in /opt/sanding/app
+docker compose run --rm api python -m sanding.cli generate-keys   # keys for /etc/sanding/app.env
+docker compose build
+docker compose up -d                 # migrate runs first; api, worker and mcp wait for it
+curl -s http://127.0.0.1:8000/readyz
+
+docker compose run --rm -it api python -m sanding.cli create-owner <username>
+```
+
+Secrets live only in root-owned files under `/etc/sanding/`, never in Git or
+images. `SANDING_DATA_KEY` is not in database backups, so keep an offline copy.
+
+### Development
+
+The tests run against a disposable PostgreSQL database given by `DATABASE_URL`:
+
+```sh
+cd apps/server
+python -m venv .venv && . .venv/bin/activate
+pip install -e ".[test]"
+DATABASE_URL=postgresql+psycopg://sanding:sanding@localhost:5432/sanding_test pytest
+```
+
+> [!WARNING]
+> The test suite truncates every table it knows about. Point `DATABASE_URL` at
+> a throwaway database, never at a real one.
+
+## Privacy and security
+
+- **What the vendor sees.** With Robot access on, the vendor's agent receives
+  reminder titles and times, never notes. Review the vendor's terms before
+  letting personal or company data through ([SECURITY.md](docs/SECURITY.md)).
+- **Credentials.** The MCP access-point URL is a credential and stays in the
+  VPS service environment only. TOTP secrets are encrypted at rest.
+- **Privacy by design.** The design rules out continuous audio streaming to the
+  cloud. The camera is off by default, raw audio is not kept by default, and
+  stop and mute stay local to the device ([P10, P12](PRINCIPLES.md)). The
+  local controls are not yet verified on the pilot route.
+- **Permissions are checked outside the model.** Learned preferences can never
+  raise privileges ([P05](PRINCIPLES.md)).
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [VISION.md](VISION.md) | Product vision, pillars, MVP and non-goals |
+| [PRINCIPLES.md](PRINCIPLES.md) | The seventeen product and engineering principles |
+| [REQUIREMENTS.md](REQUIREMENTS.md) | Requirements with IDs and acceptance evidence |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System design, modules, AI gateway, threat model |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | R0–R3 delivery plan and decision register |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Single-VPS runbook |
+| [docs/R0-HARDWARE-FEASIBILITY.md](docs/R0-HARDWARE-FEASIBILITY.md) | Bench log from the real K151 |
+| [docs/FACTORY-VOICE-MCP.md](docs/FACTORY-VOICE-MCP.md) | Factory voice + MCP experiment and results |
+| [docs/BEHAVIOR.md](docs/BEHAVIOR.md) | Identity settings and the interaction state machine |
+| [docs/MEMORY.md](docs/MEMORY.md) | Memory taxonomy, retrieval and deletion |
+| [docs/DEVICE-PROTOCOL.md](docs/DEVICE-PROTOCOL.md) | Device protocol for the direct route |
+| [docs/SECURITY.md](docs/SECURITY.md) | Trust boundaries and threat register |
+| [docs/adr/](docs/adr) | Architecture decision records |
+
+## License
+
+[Apache License 2.0](LICENSE). Open-core packaging for any later public
+release has not been decided yet ([VISION.md](VISION.md) §10).
+
+<p align="center"><sub>Sanding is a <a href="https://thelabs.id">theLabs</a> project. M5Stack and StackChan are trademarks of their respective owners; Sanding is not affiliated with them.</sub></p>
