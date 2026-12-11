@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% block title %}Measurements{% endblock %}
+{% block content %}
+{% set tz = owner.timezone %}
+{% set STATE = {"meets": ("ok", "Meets target"), "misses": ("bad", "Misses target"), "pending": ("", "Not enough data")} %}
+<header class="page-head">
+  <div>
+    <h1>Measurements</h1>
+    <p class="lead">Evidence for the R1 release gate, from Sanding's own records. The targets are provisional until you agree them before the pilot.</p>
+  </div>
+  <nav class="window" aria-label="Period">
+    {% for d in (7, 30) %}<a href="/measurements?days={{ d }}"{% if d == days %} aria-current="page"{% endif %}>{{ d }} days</a>{% endfor %}
+  </nav>
+</header>
+
+<section class="targets" aria-label="Release gate targets">
+  {% for g in gates %}
+  <article class="target">
+    <p class="dateline">{{ g.code }}</p>
+    <h2>{{ g.name }}</h2>
+    <p class="target-value">{{ g.verdict }}</p>
+    <p class="meta">Target: {{ g.target }}</p>
+    <p><span class="status {{ STATE[g.state][0] }}">{{ STATE[g.state][1] }}</span></p>
+  </article>
+  {% endfor %}
+</section>
+
+<div class="split" id="voice">
+  <section class="composer" aria-labelledby="trial-h">
+    <h2 id="trial-h">Log a voice trial</h2>
+    <form method="post" action="/measurements/voice" class="form-stack">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <p class="meta">Ask the robot something it must answer, and time from the end of your sentence to the first word of a real answer (not a chime or “hmm”). A phone video makes this precise.</p>
+      <label>Language
+        <select name="language"><option value="en">English</option><option value="id">Indonesian</option></select>
+      </label>
+      <label>Seconds <span class="hint">For example 3.4</span>
+        <input name="seconds" inputmode="decimal" required maxlength="6" autocomplete="off">
+      </label>
+      <label class="check"><input type="checkbox" name="reply_ok" checked>
+        <span>The reply was correct, in the right language</span></label>
+      <label>Note <span class="hint">Optional. What you asked, in a few words; no personal details.</span>
+        <input name="note" maxlength="120" autocomplete="off">
+      </label>
+      <div class="actions"><button>Log trial</button></div>
+    </form>
+  </section>
+
+  <div class="measure-col">
+    <section aria-labelledby="voice-h">
+      <div class="section-title"><h2 id="voice-h">Voice trials</h2><span class="count">{{ voice|sum(attribute='trials') }}</span></div>
+      <dl class="facts stats">
+        {% for v in voice %}
+        <div><dt>{{ 'English' if v.language == 'en' else 'Indonesian' }}, last {{ days }} days</dt>
+          <dd>{{ v.trials }} trials · p50 {{ '%.1f s'|format(v.p50) if v.p50 is not none else '–' }} · p95 {{ '%.1f s'|format(v.p95) if v.p95 is not none else '–' }} · {{ v.replies_ok }} correct
+          {% if v.trials < m.MIN_SAMPLES %}<span class="muted">· {{ m.MIN_SAMPLES - v.trials }} more needed</span>{% endif %}</dd></div>
+        {% endfor %}
+      </dl>
+      {% if trials %}<p class="meta">Latest {{ trials|length }}. Remove any trial logged by mistake.</p>{% endif %}
+      {% for t in trials %}
+      <div class="list-row">
+        <div>
+          <div class="title"><span class="time">{{ '%.1f'|format(t.seconds) }} s</span> · {{ 'English' if t.language == 'en' else 'Indonesian' }}{% if not t.reply_ok %} · <span class="flag">wrong reply</span>{% endif %}</div>
+          <div class="sub"><span class="time">{{ when(t.created_at, tz, now) }}</span>{% if t.note %}<span>{{ t.note }}</span>{% endif %}</div>
+        </div>
+        <div class="row-actions">
+          <form method="post" action="/measurements/voice/{{ t.id }}/delete" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="quiet small">Remove</button></form>
+        </div>
+      </div>
+      {% else %}
+      <p class="empty">No trials yet. Log at least {{ m.MIN_SAMPLES }} in each language.</p>
+      {% endfor %}
+    </section>
+
+    <section aria-labelledby="dispatch-h">
+      <div class="section-title"><h2 id="dispatch-h">Reminder dispatch</h2><span class="count">{{ dispatch.counted }}</span></div>
+      <p class="meta">Time from a reminder's due moment to the server recording it. Not counted: {{ dispatch.excluded_downtime }} due while the server was down (listed under availability), {{ dispatch.excluded_backdated }} created already overdue.</p>
+      <dl class="facts stats">
+        <div><dt>On time</dt><dd>{{ dispatch.on_time }} of {{ dispatch.counted }}</dd></div>
+        <div><dt>p95 / worst</dt><dd>{{ '%.1f s'|format(dispatch.p95_seconds) if dispatch.p95_seconds is not none else '–' }} / {{ '%.1f s'|format(dispatch.worst_seconds) if dispatch.worst_seconds is not none else '–' }}</dd></div>
+      </dl>
+      {% for scheduled, seconds in dispatch.late %}
+      <div class="list-row"><div><div class="title">{{ '%.0f'|format(seconds) }} s late</div><div class="sub"><span class="time">due {{ when(scheduled, tz, now) }}</span></div></div></div>
+      {% endfor %}
+    </section>
+
+    <section aria-labelledby="uptime-h">
+      <div class="section-title"><h2 id="uptime-h">Availability</h2><span class="count">{{ uptime.outages|length }}</span></div>
+      <p class="meta">The scheduler samples every minute and checks that the console answers. A minute with no sample means the scheduler, database or whole server was down. Public reachability (DNS, TLS, proxy) needs an outside monitor.</p>
+      {% if uptime.since %}
+      <dl class="facts stats">
+        <div><dt>Measured since</dt><dd>{{ when(uptime.since, tz, now) }}</dd></div>
+        <div><dt>Down</dt><dd>{{ uptime.no_sample + uptime.api_failed }} of {{ uptime.expected }} minutes</dd></div>
+      </dl>
+      {% for start, minutes in uptime.outages[:10] %}
+      <div class="list-row"><div><div class="title">{{ minutes }} min down</div><div class="sub"><span class="time">from {{ when(start, tz, now) }}</span></div></div></div>
+      {% endfor %}
+      {% else %}<p class="empty">No samples yet. They start once the scheduler runs this version.</p>{% endif %}
+    </section>
+
+    <section aria-labelledby="drill-h">
+      <div class="section-title"><h2 id="drill-h">Restore drills</h2><span class="count">{{ drills|length }}</span></div>
+      <p class="meta">Recorded by <code>sanding-restore-drill.sh</code>, which restores the newest backup into a throwaway database. The time covers the data restore only; the full recovery steps add to it.</p>
+      {% for e in drills %}
+      <div class="list-row"><div>
+        <div class="title">{% if e.outcome == 'ok' %}Passed{% else %}Failed{% endif %} · restore {{ e.detail.seconds }} s</div>
+        <div class="sub"><span class="time">{{ when(e.at, tz, now) }}</span><span>backup {% if e.detail.backup_age_hours is not none %}{{ e.detail.backup_age_hours }} h old{% else %}age unknown{% endif %}</span></div>
+      </div></div>
+      {% else %}<p class="empty">No drill recorded yet. It needs the backup key; see docs/DEPLOYMENT.md.</p>{% endfor %}
+    </section>
+  </div>
+</div>
+{% endblock %}

@@ -6,6 +6,8 @@
   python -m sanding.cli unlock USERNAME
   python -m sanding.cli generate-keys
   python -m sanding.cli post-restore
+  python -m sanding.cli report USERNAME [--days 30]
+  python -m sanding.cli record-drill --seconds N [--backup-age-hours H] [--failed]
 
 Passwords are read from the terminal (or SANDING_NEW_PASSWORD for automation).
 The TOTP secret is printed once; add it to an authenticator app.
@@ -21,7 +23,7 @@ import qrcode
 from cryptography.fernet import Fernet
 from sqlalchemy import select
 
-from . import security, services
+from . import measures, security, services
 from .db import session_scope
 from .models import Owner
 
@@ -68,6 +70,13 @@ def main() -> None:
     restore = sub.add_parser("post-restore", help="run after restoring a backup, before starting api and mcp")
     restore.add_argument("--keep-credentials", action="store_true",
                          help="keep restored passwords and authenticator secrets (only if none changed since the snapshot)")
+    report = sub.add_parser("report", help="print the R1 gate measurements (NFR-01 to NFR-04)")
+    report.add_argument("username")
+    report.add_argument("--days", type=int, default=30, choices=range(1, 401), metavar="1-400")
+    drill = sub.add_parser("record-drill", help="record a restore drill result (run by sanding-restore-drill.sh)")
+    drill.add_argument("--seconds", type=int, required=True)
+    drill.add_argument("--backup-age-hours", type=float)
+    drill.add_argument("--failed", action="store_true")
     args = parser.parse_args()
 
     if args.command == "generate-keys":
@@ -77,6 +86,17 @@ def main() -> None:
 
     if args.command == "post-restore":
         post_restore(keep_credentials=args.keep_credentials)
+        return
+
+    if args.command == "record-drill":
+        with session_scope() as session:
+            measures.record_drill(session, max(args.seconds, 0), args.backup_age_hours, not args.failed)
+        print("Restore drill recorded.")
+        return
+
+    if args.command == "report":
+        with session_scope() as session:
+            print(measures.report_text(session, find(session, args.username), days=args.days))
         return
 
     # Prompt before opening a transaction, so no row lock is held while waiting for the operator.

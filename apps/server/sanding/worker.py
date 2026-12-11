@@ -5,12 +5,15 @@ Run: python -m sanding.worker
 """
 
 import logging
+import os
 import signal
 import socket
 import threading
+import urllib.request
 
 from sqlalchemy.dialects.postgresql import insert
 
+from . import measures
 from .config import settings
 from .db import session_scope
 from .models import Heartbeat
@@ -26,10 +29,27 @@ def beat(session, name: str, **info) -> None:
                     .on_conflict_do_update(index_elements=["name"], set_={"beat_at": now, "info": info}))
 
 
+def probe_api() -> bool | None:
+    """NFR-03: is the API answering? None when no probe URL is configured (e.g. in tests)."""
+    url = os.getenv("SANDING_API_PROBE_URL", "")
+    if not url:
+        return None
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:  # noqa: S310 (fixed internal URL from config)
+            return response.status == 200
+    except Exception:
+        return False
+
+
 def tick() -> tuple[int, int]:
+    api_ok = probe_api()  # outside the transaction: no row lock is held while waiting on the network
     with session_scope() as session:
         recorded = record_due(session)
         expired = expire_stale(session)
+        now = utcnow()
+        measures.record_minute(session, now, api_ok)
+        if now.minute == 0:  # a few cheap indexed deletes an hour
+            measures.prune_minutes(session, now)
         beat(session, "worker", host=socket.gethostname(), recorded=recorded, expired=expired)
     return recorded, expired
 
