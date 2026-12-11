@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from sanding import measures, services, worker
+from sanding import measures, scheduling, services, worker
 from sanding.models import AuditEvent, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
 from sanding.web.app import QuietHealthProbes
 
@@ -163,6 +163,56 @@ def test_a_stuck_recurring_reminder_counts_every_missed_instant_in_the_window(se
     d = measures.dispatch(session, owner, NOW, days=7)
     assert (d.counted, d.unrecorded, d.on_time) == (7, 7, 0)            # one per day inside the window
     assert measures.dispatch(session, owner, NOW, days=30).unrecorded == 9      # 8 days ago through 1 hour ago
+
+
+@pytest.mark.parametrize("recurrence", ["daily", "weekdays", "weekly"])
+def test_a_reminder_stuck_for_years_still_counts_every_miss_in_the_window(session, recurrence):
+    owner = make_owner(session)
+    tz = "America/New_York"                      # crosses DST many times in three years
+    healthy(session, minutes(NOW.replace(second=0) - timedelta(days=31), 31 * 24 * 60 + 1))
+    stuck_since = datetime(2023, 11, 28, 7, 30, tzinfo=UTC)     # about 1,110 days before NOW
+    reminder = add_reminder(session, owner, created_at=stuck_since - timedelta(days=1), next_due_at=stuck_since)
+    reminder.recurrence, reminder.timezone, reminder.first_due_at = recurrence, tz, stuck_since
+    session.commit()
+
+    start = NOW.replace(second=0) - timedelta(days=30)
+    cutoff = NOW.replace(second=0) - timedelta(seconds=60)
+    anchor, due, expected = scheduling.wall_time(reminder), stuck_since, []
+    while due < cutoff:                          # brute force, no cap: what the scheduler would produce
+        if due >= start:
+            expected.append(due)
+        due = scheduling.next_after(due, recurrence, tz, anchor)
+    d = measures.dispatch(session, owner, NOW, days=30)
+    assert not d.incomplete and d.unrecorded == len(expected) > 0
+    # The ten listed misses are the oldest ones (largest delay), and they are real instants of the series.
+    assert sorted(due for due, _, _ in d.late) == expected[:10]
+
+
+def test_an_incomplete_walk_never_passes(session, monkeypatch):
+    owner = make_owner(session)
+    base = NOW.replace(second=0) - timedelta(days=2)
+    healthy(session, minutes(base, 2 * 24 * 60 + 1))
+    reminder = add_reminder(session, owner, created_at=base - timedelta(days=1))
+    for i in range(25):
+        occur(session, reminder, base + i * 30 * MIN, 5)
+    add_reminder(session, owner, created_at=base - timedelta(days=60), next_due_at=base - timedelta(days=40))
+    session.commit()
+    monkeypatch.setattr(measures, "MAX_CATCH_UP", 3)
+    d = measures.dispatch(session, owner, NOW, days=30)
+    assert d.incomplete and d.share == 1
+    assert measures.dispatch_gate(d).state == "pending"
+
+
+def test_a_rewound_cursor_does_not_count_a_recorded_occurrence_twice(session):
+    owner = make_owner(session)
+    healthy(session, minutes(NOW.replace(second=0) - 60 * MIN, 61))
+    due = NOW.replace(second=0) - 30 * MIN
+    reminder = add_reminder(session, owner, created_at=due - timedelta(hours=1), next_due_at=due)  # edited back
+    reminder.recurrence = "none"
+    occur(session, reminder, due, 4)
+    session.commit()
+    d = measures.dispatch(session, owner, NOW, days=7)
+    assert (d.counted, d.on_time, d.unrecorded) == (1, 1, 0)
 
 
 def test_dispatch_waits_for_the_deadline_minute_to_close(session):

@@ -15,7 +15,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from .models import AuditEvent, Owner, Reminder, ReminderOccurrence, UptimeMinute, VoiceTrial
-from .scheduling import MAX_CATCH_UP, anchor_of, next_after
+from .scheduling import MAX_CATCH_UP, anchor_of, next_after, skip_to
 
 VOICE_TARGET_P95 = 5.0          # NFR-01: seconds, end of utterance to first substantive audible reply
 DISPATCH_TARGET_SECONDS = 60    # NFR-02: recorded within 60 s ...
@@ -130,6 +130,7 @@ class Dispatch:
     counted: int = 0
     on_time: int = 0
     unrecorded: int = 0             # overdue by more than the target and still not recorded: misses
+    incomplete: bool = False        # a reminder's outstanding instants could not all be enumerated
     p95_seconds: float | None = None
     worst_seconds: float | None = None
     excluded_backdated: int = 0     # due before the reminder existed: caught up on creation
@@ -151,7 +152,7 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
     start = minute_of(now) - timedelta(days=days)
     # A deadline falling in the minute in progress is not judged: that minute's evidence is incomplete.
     cutoff = minute_of(now) - timedelta(seconds=DISPATCH_TARGET_SECONDS)
-    reminder_cols = (Reminder.created_at, Reminder.recurrence, Reminder.timezone, Reminder.anchor_time,
+    reminder_cols = (Reminder.id, Reminder.created_at, Reminder.recurrence, Reminder.timezone, Reminder.anchor_time,
                      Reminder.first_due_at)
     recorded = (select(ReminderOccurrence.scheduled_at.label("due"), ReminderOccurrence.recorded_at.label("rec"),
                        *reminder_cols)
@@ -165,18 +166,26 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
                    .where(Reminder.owner_id == owner.id, Reminder.status == "active",
                           Reminder.next_due_at.is_not(None), Reminder.next_due_at < cutoff))
     # One statement, one snapshot: a tick committing between two reads cannot drop an occurrence.
-    items = []
-    for due, rec, created, recurrence, tz_name, anchor_time, first_due in session.execute(union_all(recorded, outstanding)):
+    rows = session.execute(union_all(recorded, outstanding)).all()
+    items, seen, result = [], set(), Dispatch()
+    for due, rec, reminder_id, created, *_ in rows:
         if rec is not None:
             items.append((due, rec, created))
+            seen.add((reminder_id, due))
+    for due, rec, reminder_id, created, recurrence, tz_name, anchor_time, first_due in rows:
+        if rec is not None:
             continue
         anchor = anchor_of(anchor_time, first_due, tz_name)
+        due = skip_to(due, recurrence, tz_name, anchor, start)  # never walk years of backlog before the window
         for _ in range(MAX_CATCH_UP):
             if due is None or due >= cutoff:
                 break
-            if due >= start:
+            # An edit can move the cursor back onto an instant that is already recorded: count it once.
+            if due >= start and (reminder_id, due) not in seen:
                 items.append((due, None, created))
             due = next_after(due, recurrence, tz_name, anchor)
+        else:
+            result.incomplete = True
 
     first = _first_sample(session)
     rows = _samples(session, start, minute_of(now)) if first is not None else {}
@@ -189,7 +198,7 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
             moment += MINUTE
         return False
 
-    result, delays = Dispatch(), []
+    delays = []
     for due, rec, created in items:
         if due < created:
             result.excluded_backdated += 1
@@ -345,10 +354,16 @@ def voice_gate(voices: list[Voice]) -> Gate:
 
 
 def dispatch_gate(d: Dispatch) -> Gate:
-    state = ("meets" if d.share >= DISPATCH_TARGET_SHARE else "misses") if d.counted >= MIN_SAMPLES else "pending"
+    if d.counted >= MIN_SAMPLES and d.share < DISPATCH_TARGET_SHARE:
+        state = "misses"
+    elif d.counted >= MIN_SAMPLES and not d.incomplete:
+        state = "meets"
+    else:
+        state = "pending"   # too few occurrences, or the evidence could not be fully enumerated
+    verdict = f"{pct(d.share)} on time ({d.on_time} of {d.counted})"
     return Gate("NFR-02", "Reminder dispatch",
                 f"≥ {DISPATCH_TARGET_SHARE:.0%} recorded within {DISPATCH_TARGET_SECONDS} s", state,
-                f"{pct(d.share)} on time ({d.on_time} of {d.counted})")
+                verdict + (" · incomplete" if d.incomplete else ""))
 
 
 def uptime_gate(session: Session, now: datetime) -> Gate:
