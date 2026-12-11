@@ -88,17 +88,25 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
 
 ### Built and tested
 
-- **Owner console.** FastAPI and server-rendered pages. Password plus TOTP
-  sign-in, lockout after five failed steps, and an audit log.
+- **Owner console.** FastAPI and server-rendered pages, in light and dark.
+  Password plus TOTP sign-in, set up from a QR code. Lockout after five failed
+  steps, per-address rate limits, and an audit log. Signing out, changing the
+  password or resetting MFA ends every session.
 - **Durable reminders.** The VPS worker is the only scheduler. Each due
   occurrence gets a stable ID and is recorded exactly once, with the robot
   unplugged and no PC running.
 - **Versioned identity settings**, editable in the console.
 - **`sanding_reminders` robot tool.** A read-only MCP tool. It stays off until
-  the owner enables **Settings → Robot access**. It returns titles and times
-  only, never notes, and every call is audited.
-- **Operations.** Docker Compose on one VPS, nightly checksummed backups and a
-  scripted restore drill.
+  the owner enables **Settings → Robot access** and records a review of the
+  vendor's terms. It returns titles and times only, never notes, and never
+  reminders marked **Keep private from the robot**. During quiet hours it names
+  only reminders allowed for quiet hours and counts the rest. Every call is
+  audited, including refused ones.
+- **Operations.** Docker Compose on one VPS. Nightly backups are encrypted with
+  [age](https://age-encryption.org) to a key kept offline and copied offsite
+  with rclone. A restore drill decrypts the newest backup into a throwaway
+  database. A `post-restore` step signs out every session and switches robot
+  access off until the owner approves it again.
 
 ### Measured in R0
 
@@ -107,7 +115,8 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
 | Factory voice + Sanding MCP tool, English | ✅ Five logged calls returned the current VPS value, and the robot spoke it |
 | Same route, Indonesian request | ❌ Tool call worked, but the reply came back in English |
 | Direct VPS voice route, server-side | ❌ 5.6–14.3 s from end of speech to first reply audio, against a 5 s target |
-| Touch, microphone, speaker, servo, close-range wake word | ✅ Owner-observed on firmware v1.6.2 |
+| Touch, microphone, speaker, servo | ✅ Owner-observed on firmware v1.6.2 |
+| Wake word “Hi, StackChan” on the factory firmware | ✅ Hands-free at a distance, owner-observed. Distance and false starts unmeasured |
 | Local stop, mute and reconnect on the pilot route | ⬜ Not yet tested |
 
 Every row comes from the [hardware bench log](docs/R0-HARDWARE-FEASIBILITY.md)
@@ -118,8 +127,6 @@ and the [factory voice experiment](docs/FACTORY-VOICE-MCP.md).
 - On the pilot route, the vendor's agent runs the conversation, persona and
   voice. Sanding cannot yet make the robot speak first. Reminders come due on
   the VPS, and the robot reads them out when you ask.
-- Backups currently stay on the same VPS. Encrypted offsite copies are still
-  open.
 - Indonesian replies, local controls and timed latency still need verifying on
   the pilot route.
 
@@ -193,24 +200,26 @@ images. `SANDING_DATA_KEY` is not in database backups, so keep an offline copy.
 
 ### Development
 
-The tests run against a disposable PostgreSQL database given by `DATABASE_URL`:
+The tests erase every table before each test. They never use `DATABASE_URL`.
+They refuse to run unless `SANDING_TEST_DATABASE_URL` names a database ending
+in `_test`:
 
 ```sh
 cd apps/server
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[test]"
-DATABASE_URL=postgresql+psycopg://sanding:sanding@localhost:5432/sanding_test pytest
+SANDING_TEST_DATABASE_URL=postgresql+psycopg://sanding:sanding@localhost:5432/sanding_test pytest
 ```
-
-> [!WARNING]
-> The test suite truncates every table it knows about. Point `DATABASE_URL` at
-> a throwaway database, never at a real one.
 
 ## Privacy and security
 
-- **What the vendor sees.** With Robot access on, the vendor's agent receives
-  reminder titles and times, never notes. Review the vendor's terms before
-  letting personal or company data through ([SECURITY.md](docs/SECURITY.md)).
+- **What the vendor sees.** Nothing personal until the owner turns on Robot
+  access and records a review of the vendor's terms, processing location and
+  retention. Then the vendor's agent receives reminder titles and times. It
+  never receives notes or reminders marked private
+  ([SECURITY.md](docs/SECURITY.md)).
+- **Backups.** Backups are encrypted to a public key. The private key stays
+  offline, so neither the VPS nor the offsite store can read them.
 - **Credentials.** The MCP access-point URL is a credential and stays in the
   VPS service environment only. TOTP secrets are encrypted at rest.
 - **Privacy by design.** The design rules out continuous audio streaming to the
