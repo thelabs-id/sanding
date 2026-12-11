@@ -2,10 +2,12 @@
 Version 0.2 | Draft | 2026-12-11
 
 ## Delivery strategy
-Personal-first, public later; one StackChan and one owner, VPS-hosted modular monolith. OpenRouter preferred for cloud LLMs, independent speech adapters. No local computer or GPU required in operation. Each release must be usable and independently tested. No calendar commitments or effort estimates until hardware spike. Requirements.md IDs are authoritative.
+Personal-first, public later; one StackChan and one owner, VPS-hosted modular monolith. OpenRouter remains preferred for Sanding-owned generation. The factory XiaoZhi voice service is an R0 candidate for the pilot. Each route is designed to run without the development PC or a GPU. Each release must be usable and independently tested. Requirements.md IDs are authoritative.
 
 ## R0 — Feasibility spike (pre-release)
-Follow the [R0 test plan and evidence log](R0-HARDWARE-FEASIBILITY.md). Identify the actual board, firmware and recovery route. Compare official/XiaoZhi and community firmware paths. Prove bilingual cloud voice through the VPS, touch, local stop/mute, bounded motion and reconnect on the device. Evaluate local wake word and record the tested audio format, timings and memory use. R0 exits with a reproducible demonstration and a verified recovery procedure. A touch-only pilot requires owner approval if local wake word fails.
+Keep the working factory K151 setup and run the [factory voice MCP experiment](FACTORY-VOICE-MCP.md) next. Confirm the VPS connector goes online, the factory AI discovers the single synthetic tool, and explicit voice requests return the current VPS value. Measure ordinary factory turns and tool turns separately in English and Indonesian.
+
+Keep the [direct VPS voice bench and evidence](R0-HARDWARE-FEASIBILITY.md) available for comparison. Continue local stop, mute, reconnect, wake word and recovery checks on the route considered for release. Decide the R1 voice route after reviewing the timing, privacy, identity and unsolicited-reminder evidence. A touch-only pilot or console-only reminder limitation requires owner approval.
 
 ## R1 — Talking companion
 | Workstream | Deliverable | Requirements |
@@ -34,7 +36,8 @@ Keep one monorepo; issue per requirement or technical decision; link tests and a
 ## Decision register
 | Decision | Owner / evidence | When |
 |---|---|---|
-| Firmware and codec | Hardware spike | R0 |
+| Pilot voice and tool route | Actual factory tool invocation, comparable latency, data boundaries, identity and reminder delivery | R0/R1 |
+| Firmware and codec for the direct route | Hardware spike | When needed for comparison |
 | Wake word feasibility | Actual device test | R0 |
 | Speech providers and model routing | Latency, quality, cost and privacy tests | R0/R1 |
 | VPS sizing/region | Load and latency benchmark | R1 |

@@ -4,6 +4,8 @@ Version 0.2 | Draft | 2026-12-11
 ## Design
 PostgreSQL is canonical. R1 uses explicit preferences and scoped exact or lexical lookup. Add a derived vector index only when retrieval evidence justifies it. Cloud providers receive the minimum authorized context. Identity and history survive model switches, disconnection and restarts. Scope records by owner and workspace from R1. Treat model inference as unconfirmed.
 
+The [factory voice experiment](FACTORY-VOICE-MCP.md) uses a disposable synthetic fixture and redacted tool audit data. Factory conversation history and persona remain under the factory service's controls. Test any later history import, ownership, and deletion rights separately before using vendor-managed conversation data as Sanding memory.
+
 ## Taxonomy
 | Type | Meaning | Release |
 |---|---|---|

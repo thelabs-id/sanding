@@ -26,7 +26,7 @@ Initial audience: the founder as a single owner with StackChan, multiple work co
 - Personal project first; public product later; open-core direction.
 - One persistent identity per owner, with a customizable personal name.
 - Cloud-first self-hosted VPS; no local computer, local LLM or GPU dependency.
-- OpenRouter preferred for LLM inference; direct and alternative cloud providers supported through abstractions. Speech and embeddings may use separate providers.
+- OpenRouter preferred for Sanding-owned LLM inference. Direct and alternative cloud providers remain available through adapters. Speech and embeddings may use separate providers.
 - StackChan first; hardware-neutral protocol and runtime.
 - Touch activation and a local wake-word target, subject to R0 hardware validation; configurable per-capability autonomy; memory and adaptive behavior.
 - Proposed public paths: `thelabs.id/en/sanding`, `sanding.thelabs.id`, repository `theLabs/sanding`. Availability and trademark clearance are not verified.
@@ -39,6 +39,8 @@ Persistent model-independent identity, programmable capabilities, physical expre
 
 ## 8. MVP and non-goals
 R1 is a personal pilot with English and Indonesian voice, touch, expressions, persistent identity and explicit preferences, durable reminders, and a small web console. The first MVP adds one useful read-only MCP capability in R2. A personal calendar briefing is a candidate. The R3 roadmap develops broader initiative, authorized delegation and adaptive behavior after pilot review. Custom hardware, a marketplace, always-on camera, unrestricted autonomy, multi-user commercial service and model training are outside the first MVP.
+
+The [factory voice experiment](docs/FACTORY-VOICE-MCP.md) tests a path to a personal pilot by keeping the existing StackChan voice setup and giving it one synthetic Sanding tool. It tests usefulness while the production voice route remains open. The durable identity, memory, and reminder schedule belong to Sanding's VPS design. A pilot limited to console reminders would need owner approval.
 
 ## 9. Success measures
 Proposed pilot targets: at least 90% success on scripted voice/task scenarios in each language, at least 95% of due reminders recorded within 60 seconds when the VPS scheduler and database are available, and zero unauthorized capability actions in acceptance tests. Set latency, task-success and cost review thresholds before the pilot. Over two to four weeks, compare recurring tasks on the robot and the owner's usual phone or console. Record eligible attempts, outcomes, cost, reconnect behavior and reasons for choosing each interface. Evaluate broader proactive notification usefulness when that feature enters a pilot.

@@ -2,7 +2,9 @@
 Version 0.2 | Draft | 2026-12-11
 
 ## Scope
-Hardware-agnostic contract, StackChan first. The device opens an outbound secure connection to the VPS. The [R0 spike](R0-HARDWARE-FEASIBILITY.md) checks the firmware route, audio, and on-device wake word. Use a transport adapter if it preserves Sanding's expiry, sequencing, authentication and local controls. Touch activation is mandatory. A touch-only pilot requires owner approval if local wake word fails.
+Hardware-agnostic contract for the direct device route, StackChan first. The device opens an outbound secure connection to the VPS. The [R0 spike](R0-HARDWARE-FEASIBILITY.md) checks the route, audio, and on-device wake word. Use a transport adapter if it preserves Sanding's expiry, sequencing, authentication and local controls. Touch activation is mandatory. A touch-only pilot requires owner approval if local wake word fails.
+
+The [factory voice experiment](FACTORY-VOICE-MCP.md) uses the factory account and voice connection. Sanding's VPS connector exposes one MCP capability over the vendor session. The direct device envelope, enrollment, and control tests below apply to the direct route. Keep their guarantees open until the selected release route demonstrates them.
 
 ## Enrollment and connection
 Owner authenticates to console and creates short-lived single-use pairing token. Device exchanges token via HTTPS for a unique revocable device credential; do not embed provider secrets. Store credential in available protected device storage, subject to hardware validation. TLS certificate validation mandatory. WSS authenticates device before application messages. Server binds owner/device scope to credential; payload identity is never authoritative. Rotate/revoke credentials from console. On reconnect use exponential backoff with jitter (proposed 1–60 s). New session invalidates stale commands.

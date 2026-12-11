@@ -2,7 +2,9 @@
 Version 0.2 | Draft | 2026-12-11
 
 ## Scope and trust boundaries
-Public internet connects StackChan and console to a self-hosted VPS. PostgreSQL and worker are private services. Cloud LLM, STT, TTS, embedding and external tool providers are separate trust domains. Assume model outputs, retrieved documents, email bodies and tool results are untrusted. Single-owner MVP does not eliminate workspace isolation. Company data onboarding requires explicit authorization and provider data-policy review.
+The direct route connects StackChan and the console to a self-hosted VPS over the public internet. PostgreSQL and the worker are private services. Cloud LLM, STT, TTS, embedding and external tool providers are separate trust domains. Assume model outputs, retrieved documents, email bodies and tool results are untrusted. Company data onboarding requires explicit authorization and provider data-policy review.
+
+In the [factory voice experiment](FACTORY-VOICE-MCP.md), the factory service handles speech and the vendor model chooses tool calls. The Sanding connector dials the vendor access point outbound over WSS. Sanding checks the tool invocation before serving the synthetic result, which flows back to the vendor agent for speech. The vendor session conveys tool traffic and carries no Sanding console authorization.
 
 ## Threat and control register
 | Risk | Required control | Verification |
@@ -16,6 +18,7 @@ Public internet connects StackChan and console to a self-hosted VPS. PostgreSQL 
 | Duplicate external side effect | Idempotency, durable execution record, reconciliation | Retry and crash tests |
 | Audio/camera exposure | Local activation/mute, camera disabled, no raw audio retention | Actual-device privacy test |
 | Provider data exposure | Scope-specific provider allowlist, minimal payload, redaction | Disallowed fallback rejected |
+| Factory MCP access point exposed or misused | Store the URL as a secret in the VPS service environment, allowlist one read-only tool, and scope the connector to synthetic data | Verify URL redaction, an unrelated voice prompt causes no call, disabled connector stops access, and credential rotation or revocation behavior is documented |
 | Runaway cost | Per-owner and capability budgets, concurrency/time limits | Exhausted budget prevents nonessential calls |
 | Physical motion hazard | Local bounds and stop override | Hardware test |
 | Data loss | Encrypted offsite backup and restore drills | RPO/RTO measurement |
@@ -26,6 +29,8 @@ Console uses authenticated owner sessions and MFA through a maintained implement
 
 ## Data handling
 TLS for public traffic; secrets encrypted server-side with key outside database backups, rotate and redact logs. Database only private network; least-privilege service accounts. No third-party API tokens on robot. Enforce workspace-specific provider permissions including fallback. Avoid recording raw audio; camera disabled by default. Provide memory correction/deletion and retention controls as specified in MEMORY.md. Assess cloud AI provider retention and processing terms before sharing confidential content. Store redacted audit events with actor, workspace, action, policy decision, timestamp, correlation and outcome; never store raw secrets or full prompts by default.
+
+Use disposable fixtures for factory MCP testing. Record field names and the minimum redacted metadata needed to verify discovery, invocation and recovery. Keep the access point URL, tokens, raw audio and full transcripts out of logs and Git. Before enabling real data, review the vendor's applicable terms, processing location, transcript retention, access and deletion controls. Sanding's deletion workflow covers the state it stores. Separately verify how to delete copies retained by the factory service.
 
 ## Deployment and operations
 Expose HTTPS only plus restricted administrative access. Use patched VPS OS, SSH keys, least privilege, firewall, private database, container resource limits, reproducible images and secret-free public repository. Monitor authentication anomalies, job failures, provider spend, disk and backup health. Encrypted daily offsite backup; proposed RPO 24h, RTO 4h. Restore into isolated environment and reapply deletion ledger before exposing service. Single VPS is not HA. Document dependency update, incident triage, credential rotation, device revocation and recovery procedures.

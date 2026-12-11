@@ -4,6 +4,8 @@ Version 0.2 | Draft | 2026-12-11
 ## Purpose and boundaries
 Sanding is one persistent identity combining companionship, assistance and agency. Behavior is observable software state, not evidence of consciousness or feelings. The runtime on the VPS is authoritative for identity, permissions and tasks; the device is authoritative for local mute, stop and physical safety. English and Indonesian are supported. The owner can set name, voice, style, quiet hours and notification preferences. No local PC is required.
 
+During the [factory voice experiment](FACTORY-VOICE-MCP.md), the factory agent controls conversation and its indicators. The test covers explicit requests for a Sanding result. A scheduled Sanding reminder, spontaneous robot speech, and direct interaction-state control remain separate acceptance checks for the release route.
+
 ## Identity configuration
 Store versioned name, locale, voice reference, tone, humor, curiosity, formality, verbosity and proactivity (0–100). These are presentation preferences, not permissions. Keep immutable safety constraints outside the model prompt. A change is effective on the next turn; allow rollback. Provider changes must not change identity or memory. One identity per owner in MVP; workspace-specific context does not imply multiple personalities.
 

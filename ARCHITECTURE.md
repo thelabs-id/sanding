@@ -3,7 +3,22 @@
 **Version:** 0.1 | **Status:** Draft for review | **Date:** 2026-12-11
 
 ## 1. Architectural intent
-Cloud-first, single-owner, modular monolith with a separate background worker. StackChan is an outbound-connected endpoint; the VPS owns identity, memory, scheduling, policies and orchestration. OpenRouter is preferred for LLM inference; speech, embeddings and optional direct LLM providers remain configurable. No GPU or local PC required.
+Cloud-first, single-owner, modular monolith with a separate background worker. Sanding owns durable identity, memory, scheduling, policy, and orchestration on the VPS. OpenRouter is preferred for Sanding-owned LLM inference. Speech, embeddings, and direct LLM providers remain configurable. Operation requires neither a GPU nor a local PC.
+
+### Factory voice experiment
+
+```mermaid
+flowchart LR
+  D[Factory StackChan] <-->|Voice and device session| X[XiaoZhi AI Agent]
+  V[Connector on Sanding VPS] -->|Opens outbound WSS session| X
+  V -->|Scoped read-only invocation| C[Sanding synthetic reminder tool]
+```
+
+The [R0 experiment](docs/FACTORY-VOICE-MCP.md) reuses the factory pairing, voice service and conversational state. The connector publishes one synthetic tool from the VPS. XiaoZhi chooses when to invoke it and receives its result. Sanding validates the call and owns the fixture and audit decision. The test is limited to tool requests and replies during user-initiated conversations. Provider-independent conversational identity and Sanding-initiated playback remain route-selection gates.
+
+### Direct device architecture
+
+The following design applies when StackChan connects to Sanding for voice and device control. The existing direct VPS bench remains available to compare latency and capabilities.
 
 ```mermaid
 flowchart TD
@@ -24,7 +39,7 @@ flowchart TD
 ## 2. Technology decisions
 | Layer | Proposed choice | Rationale |
 |---|---|---|
-| Device | Community MOD or official firmware adapter | Select after real-device spike; avoid unnecessary firmware rewrite. |
+| Device | Factory voice with MCP for the next R0 experiment. Direct firmware adapter remains a candidate. | Compare observed tool use, latency, voice ownership and reminder delivery before selecting the pilot route. |
 | API | Python / FastAPI | Async IO and AI tooling. |
 | UI | Minimal authenticated browser console | Serve from FastAPI if that is the simplest pilot deployment. Use established MFA. |
 | Persistence | PostgreSQL | Transactional state and scoped lookup. Add a vector index when measured retrieval needs justify it. |
@@ -43,8 +58,12 @@ Versioned JSON control envelopes over WSS: `version`, `message_id`, `type`, `dev
 
 The [device protocol](docs/DEVICE-PROTOCOL.md) owns the message catalog. R0 may reuse an upstream transport through an adapter that preserves Sanding's expiry, sequencing and cancellation rules. The device enforces motion bounds and local stop and mute. The device connects outbound and resynchronizes on reconnect.
 
+On the factory route, the connector uses the vendor MCP session and exposes capability calls only. The device remains paired to the factory agent. The direct command envelope and Sanding enrollment apply when the device connects directly to the VPS.
+
 ## 5. Voice sequence
 Touch or local wake word opens turn; device streams audio after activation. Gateway validates session and limits. STT produces transcript; context retrieves authorized memories; LLM produces response or typed tool proposal; policy validates proposals; TTS streams audio; behavior engine sends bounded state changes. Turn cancellation stops playback and cancels outstanding inference where supported. Raw audio ephemeral by default. Fallback: clear error state and console status if cloud unavailable. Realtime speech-to-speech adapter may later replace the pipeline without changing identity or policy.
+
+That sequence describes the direct route. On factory voice turns, Sanding observes only the calls and metadata the tool connector exposes. Ordinary conversation may continue using factory voice when the connector is unavailable. A Sanding tool failure should be visible during pilot validation.
 
 ## 6. AI gateway
 Interface families: `generate`, `embed`, `transcribe`, `synthesize`, optional `realtime` and `vision`. Route by capability, supported modalities, workspace data policy, budget, latency and availability. OpenRouter initial general LLM adapter; alternative direct adapters configured independently. Store normalized usage with provider/model identifiers and cost estimates; reconcile actual billing where available. Fall back only to providers approved for that data scope. Never silently resend sensitive context to an unauthorized provider. Handle streaming, cancellation, rate limits and bounded retries. Provider output is untrusted; validate tool arguments and structured responses.
@@ -76,8 +95,8 @@ sanding/
 Python and TypeScript packages have language-specific build tooling; protocol contracts shared via versioned schemas rather than importing Python into firmware.
 
 ## 12. Implementation sequence and unresolved decisions
-1. Hardware spike: identify revision, installed firmware, recovery procedure, audio streaming, wake word, motion bounds and reconnect. Compare official vs community firmware; preserve factory recovery path.
-2. Vertical slice: enroll device, stream voice via VPS and cloud providers, animate state, persist identity.
+1. R0 next step is a factory voice session that proves discovery and invocation of one synthetic VPS tool. Preserve the factory recovery path and record comparable timings. Keep direct VPS audio and device-control tests available.
+2. Select the R1 voice route after reviewing identity, provider independence, data scope, local controls, and unsolicited reminder delivery. Implement the corresponding enrollment, voice, expression, and identity slice.
 3. Add durable tasks, reminders, web console, memory management and backup.
 4. After pilot review, add one scoped read-only MCP tool to complete the first MVP. A personal calendar briefing is a candidate. Broader R2 work adds approval policy and multi-workspace controls as needed.
 5. Use pilot results to prioritize R3 proactive evaluation, external delegation and adaptive memory.

@@ -3,7 +3,7 @@
 **Version:** 0.1 | **Status:** Draft for review | **Date:** 2026-12-11
 
 ## 1. Scope and terminology
-Owner: initial single authenticated user. Companion: persistent AI identity. Device: physical endpoint. Workspace: isolation boundary for personal or company data. Capability: a registered action with schema, permissions and execution policy. R0 tests hardware feasibility. R1 is the personal pilot. R1 plus one useful read-only MCP capability in R2 is the first MVP. Broader R2 work and R3 depend on pilot results. Priorities: MUST mandatory for assigned release; SHOULD desirable.
+Owner: initial single authenticated user. Companion: persistent AI identity. Device: physical endpoint. Workspace: isolation boundary for personal or company data. Capability: a registered action with schema, permissions and execution policy. R0 tests hardware feasibility and whether [factory voice can call a Sanding tool](docs/FACTORY-VOICE-MCP.md). R1 is the personal pilot. R1 plus one useful read-only MCP capability in R2 is the first MVP. Broader R2 work and R3 depend on pilot results. Priorities: MUST mandatory for assigned release; SHOULD desirable.
 
 ## 2. Functional requirements
 Each row defines a mandatory requirement and minimum acceptance evidence unless marked SHOULD.
@@ -68,6 +68,8 @@ Targets below are proposed pilot objectives, not verified performance guarantees
 
 ## 6. Release gates
 R1 follows the R0 hardware gate and demonstrates audio and expressions, a secure VPS connection, persistent identity, reminders, a web console and backup restore. Set review thresholds before piloting. The first MVP adds the CAP-01 read-only MCP slice after pilot review. Broader R2 requires scoped retrieval, workspace isolation and approval tests. R3 requires delegation, proactive policy, notification feedback and adaptive memory tests. Run integration tests with mock providers plus real hardware and at least one cloud provider. Record failures and owner-approved deviations before release.
+
+For R0, a successful factory voice experiment establishes that XiaoZhi discovered one synthetic read-only tool, invoked it on the VPS, and spoke the current result. CAP-01 release acceptance still requires evidence against its defined scope. The chosen route must separately meet the R1 gates for identity and provider switching (ID-01, AI-01), device controls and recovery (DEV-01–05), memory ownership and deletion (MEM-01–02), and Sanding-initiated reminder delivery (PRO-01), unless the owner approves a specific limitation.
 
 ## 7. Out of scope and open decisions
 No public multi-tenant SaaS, marketplace, biometric identity, autonomous financial transactions, unrestricted computer access, custom hardware, camera monitoring or local model hosting in initial MVP. Open: exact hardware revision, firmware route, audio codec, STT/TTS providers, wake word feasibility, retention defaults, budget thresholds, licensing and public name clearance. Company integrations require separate authorization and privacy assessment.

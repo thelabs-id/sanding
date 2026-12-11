@@ -1,6 +1,6 @@
 # R0 StackChan feasibility
 
-**Status:** R0 is paused. The K151 passed the hardware baseline, a local voice round trip and direct VPS discovery and WSS, and played a VPS reply. The owner reported a long wait. The original settings have been restored on the verified factory firmware v1.6.2. Device voice latency and the remaining acceptance checks are still open.
+**Next R0 step.** Keep the restored factory setup and run the [factory voice MCP experiment](FACTORY-VOICE-MCP.md). The owner reports faster factory replies and confirmed the MCP access point is visible and Offline. Comparable latency measurements and a real tool call are pending. The direct VPS voice bench remains available for comparison.
 
 ## Bench log
 
@@ -16,7 +16,7 @@
 | Default wake word | Passed at close range, owner-observed | After an initial failure, the owner confirmed that “Hi, StackChan” activates the current firmware when spoken close to the device. Usable distance and repeatability are unmeasured. Recheck local wake on the selected Sanding firmware route. |
 | Local interruption and reconnect | Pending | No stop result was reported. Test local mute and stop under network loss and reconnect on the selected Sanding route. |
 | Factory recovery | Procedure located, restore pending | M5Stack documents M5Burner recovery for the official K151. Verify availability of the matching image and recovery on the unit before changing firmware. |
-| Local HTTPS voice bench | Passed in WAV loopback | Windows localhost returned valid WAV for requests marked `en` and `id` over verified TLS. Simulated provider responses verified the STT, OpenRouter and TTS handoffs. Live provider checks are pending. |
+| Local HTTPS voice bench | Passed in WAV loopback | Windows localhost returned valid WAV for requests marked `en` and `id` over verified TLS. This run verified the STT, OpenRouter and TTS handoffs with simulated provider responses. |
 | USB configuration recovery | Verified backup and readback | Read the actual NVS partition at `0x9000`, size `0x4000`, twice with matching hashes. The candidate preserved all 25 other values and set `wifi:ota_url`. Wrote only sectors `0xa000` and `0xb000` and verified the full partition digest. The original backup remains in the ignored `r0/.local` directory for USB rollback. |
 | K151-to-Sanding local voice | Passed, one physical turn | The factory firmware discovered the Sanding bridge at `192.168.0.10:8765`, opened a v1 WebSocket session, and completed an Opus-to-WAV-to-Opus round trip through the localhost HTTPS bench. The owner heard “blue notebook” played back on the robot. |
 | PC-only live cloud voice | Passed, one synthetic turn per language | The OpenRouter STT, LLM, and TTS pipeline transcribed both arithmetic questions, answered 19 in the requested language, and returned valid WAV. Full response time measured 6.13 s in English and 5.56 s in Indonesian. Speech synthesis took 4.19 s and 4.01 s respectively. These are two batch PC measurements. Measure first audible speech and p95 on the robot separately. |
@@ -32,6 +32,8 @@
 | VPS latency follow-up (2026-12-11) | Connection timing measured | COM3 observed a new connection at `13:42:37.727 WIB` and the listening state at `13:42:40.587 WIB`, a 2.86 s interval. The WSS log reported 2.80 s for the handshake path. A separate speaking transition was observed earlier in the capture. No end-of-speech timestamp was captured for either turn. |
 | Green listening light after speech (2026-12-11) | Recognition unconfirmed for the reported turn | The owner reported that green persisted after the question ended. A passive COM3 capture from `13:47:02.743` to `13:47:18.762 WIB` showed no end-of-speech, recognition, or speaking event. The current bridge waits for the WAV reply and Opus conversion before sending `tts.start`, so the light alone cannot distinguish capture from cloud processing. |
 | Restore original settings (2026-12-11) | Passed | Verified firmware v1.6.2 from the OTA image header and preserved a verified backup of the pre-restore settings. Restored the original pre-Sanding NVS at `0x9000`, verified its digest and rebooted. Wrote no firmware image. The English timing batch ended with zero saved trials, so no device p50 or p95 was calculated. |
+| Factory voice after restore | Faster, owner-observed | The owner reports that the original setup answers much faster. This is a qualitative comparison. Timing on the same device with the same prompts remains open. |
+| StackChan World MCP access point | Visible and Offline, owner-observed | A `wss://` access point is visible on the paired account. Next, run the [VPS connector experiment](FACTORY-VOICE-MCP.md). The test still needs evidence of discovery, tool invocation and an audible result. |
 
 ## Local HTTPS voice bench
 
@@ -74,9 +76,11 @@ The stock device on this unit had no visible custom URL field. USB provisioning 
 | Official/XiaoZhi-based | The source exposes separate settings for the StackChan backend and XiaoZhi service discovery. The current device has a working behavioral baseline. | Check how a test build discovers the Sanding voice endpoint and whether it preserves touch, wake, interruption and local controls. |
 | Community Stack-chan | The community publishes an M5StackChan CoreS3 firmware target and documents a XiaoZhi v1-compatible ChatService. | Check whether the selected MOD connects over the intended secure transport and preserves the same controls on this K151. |
 
-Start the custom-endpoint comparison with the official-based route if its build and recovery artifacts are available. Keep the community route as an alternative. The factory cloud interaction establishes a hardware baseline. The Sanding gate needs a separate, observed connection to the designated VPS with the PC out of the runtime path.
+The official-based direct route has completed a VPS connection and one audible response on this K151. Keep it for comparison if the factory experiment leaves gaps in latency, privacy, owned identity, or reminder delivery. The community route is another option if direct firmware work is needed. The next factory experiment uses the existing vendor pairing and a separate VPS connector.
 
 ## Test order
+
+The numbered steps below apply to the direct voice comparison. For the next test on the restored factory setup, follow the [factory voice and MCP procedure](FACTORY-VOICE-MCP.md).
 
 1. **Inventory and baseline.** Record the SKU, firmware, installation route, and USB port. With the existing firmware, check touch, microphone, speaker or voice playback, and bounded servo movement. Record what the firmware can demonstrate and any missing control. Confirm the matching factory image, recovery tool and procedure. Preserve the current image or configuration when supported before any firmware change.
 2. **Select a test route.** Compare an official/XiaoZhi-based adapter against a compatible community MOD for the observed unit. The official firmware has separate StackChan backend and XiaoZhi service-discovery settings. Verify the actual voice destinations and dependencies for each candidate. Prefer reuse if an adapter can preserve authentication, expiry, sequencing and local stop/mute.
@@ -95,7 +99,7 @@ Use synthetic phrases with easily checked meaning. Repeat the same phrases when 
 | Indonesian | Berapa dua belas ditambah tujuh? | Give 19 in Indonesian. |
 | Indonesian | Ulangi dua kata ini: buku biru. | Repeat both words. |
 
-Record one row per attempt with the language, firmware and provider, expected and observed intent, activation-to-local-feedback time, end-of-utterance-to-first-substantive-audio time, and pass or failure reason. Count attempts and successes per language. For latency, report sample count and p50 and p95 per language so a small sample is recognizable as exploratory. The draft p95 target for substantive audio is five seconds. Choose a separate local-feedback target after the baseline.
+Record one row per attempt with the route, language, firmware and provider, expected and observed reply, activation-to-local-feedback time, end-of-utterance-to-first-substantive-audio time, and pass or failure reason. Measure substantive speech separately from earcons or filler. Compare ordinary factory turns, factory turns with a Sanding call, and direct VPS turns as separate samples using comparable conditions. Count failures and timeouts in task success. Report the number of timed replies with p50 and p95. Aim for at least 20 completed timed replies per language and route for an exploratory p95. The draft p95 target is five seconds. Choose a separate local-feedback target after the baseline.
 
 ### English robot replies recorded so far
 
