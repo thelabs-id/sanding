@@ -78,3 +78,14 @@ def test_form_post_without_csrf_rejected(client, session):
     login(client)
     r = client.post("/reminders", data={"title": "x", "due_local": "2099-01-01T09:00", "csrf": "nope"})
     assert r.status_code == 403
+
+
+def test_same_origin_post_accepted_and_foreign_origin_rejected(client, session):
+    make_owner(session)
+    page = client.get("/login")
+    assert page.headers["Referrer-Policy"] == "same-origin"  # browsers send Origin: null under no-referrer
+    data = {"username": "owner", "password": PASSWORD, "csrf": csrf_of(page)}
+    assert client.post("/login", data=data, headers={"Origin": "https://evil.example"}).status_code == 403
+    r = client.post("/login", data=data, headers={"Origin": "https://testserver"}, follow_redirects=False)
+    assert r.status_code == 303
+
