@@ -100,7 +100,7 @@ def matches(received, expected):
 async def run_bridge(args, config, backend_tls, device_tls):
     scheme, socket_scheme = ("https", "wss") if device_tls else ("http", "ws")
     advertised_host = args.device_hostname or args.host
-    url = f"{socket_scheme}://{advertised_host}:{args.port}/xiaozhi/v1/"
+    url = args.public_url or f"{socket_scheme}://{advertised_host}:{args.port}/xiaozhi/v1/"
     active = asyncio.Lock()
     discovery_count = 0
     connection_count = 0
@@ -250,6 +250,7 @@ def main():
     parser.add_argument("--device-hostname", help="DNS name the StackChan uses to reach the TLS listener")
     parser.add_argument("--cert")
     parser.add_argument("--key")
+    parser.add_argument("--public-url", help="wss:// URL the StackChan uses when a TLS reverse proxy fronts the bridge")
     args = parser.parse_args()
     if not any(args.host in subnet for subnet in PRIVATE_NETWORKS):
         parser.error("Select a private bench-network address.")
@@ -260,7 +261,11 @@ def main():
         r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", args.device_hostname
     )):
         parser.error("A device hostname must be a DNS name and requires TLS.")
-    if os.getenv("SANDING_R0_TOKEN") and not args.cert:
+    if args.public_url and (args.cert or args.device_hostname or not re.fullmatch(
+        r"wss://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/xiaozhi/v1/", args.public_url
+    )):
+        parser.error("--public-url must be wss://<host>/xiaozhi/v1/ and replaces --cert and --device-hostname.")
+    if os.getenv("SANDING_R0_TOKEN") and not (args.cert or args.public_url):
         parser.error("Use a device-trusted certificate to exercise the authenticated cloud voice bench.")
     config = json.loads(args.pairing_file.read_text(encoding="utf-8-sig"))
     for name in ("device_token", "pairing_code"):
