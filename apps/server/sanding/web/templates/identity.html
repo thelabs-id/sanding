@@ -1,41 +1,64 @@
 {% extends "base.html" %}
-{% block title %}Identity{% endblock %}
+{% block title %}Companion{% endblock %}
 {% block content %}
-<h1>Identity</h1>
-<p class="muted">Presentation preferences for your companion. They never grant permissions. On the factory voice route, the vendor agent's own voice and persona settings still apply on the robot.</p>
-<section class="card">
-  <h2>Version {{ profile.version }}</h2>
-  <form method="post" action="/identity" class="form-grid">
+{% set ends = {'humor': ('Earnest', 'Playful'), 'curiosity': ('Focused', 'Inquisitive'), 'formality': ('Casual', 'Formal'),
+               'verbosity': ('Brief', 'Detailed'), 'proactivity': ('Waits to be asked', 'Offers ideas')} %}
+<header class="page-head">
+  <div>
+    <p class="dateline">Identity · version {{ profile.version }}</p>
+    <p class="persona-name">{{ profile.name }}</p>
+    <p class="lead">How your companion presents itself. These settings never grant permissions. On the factory voice route, the vendor's own voice and persona settings still apply on the robot.</p>
+  </div>
+</header>
+
+<div class="persona">
+  <form method="post" action="/identity" class="form-stack">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Name <input name="name" maxlength="64" required value="{{ profile.name }}"></label>
-    <label>Language
-      <select name="locale">
-        <option value="en" {% if profile.locale == 'en' %}selected{% endif %}>English</option>
-        <option value="id" {% if profile.locale == 'id' %}selected{% endif %}>Bahasa Indonesia</option>
-      </select>
-    </label>
-    <label>Voice reference <input name="voice_ref" maxlength="128" value="{{ profile.voice_ref }}"></label>
-    <label>Tone <input name="tone" maxlength="64" value="{{ profile.tone }}"></label>
-    {% for field in ['humor','curiosity','formality','verbosity','proactivity'] %}
-    <label>{{ field|capitalize }} ({{ profile[field] }}) <input type="range" name="{{ field }}" min="0" max="100" value="{{ profile[field] }}"></label>
-    {% endfor %}
-    <label class="wide">Change note <input name="note" maxlength="200" placeholder="Why this change"></label>
-    <div class="wide actions"><button>Save as new version</button></div>
+    <div class="form-row">
+      <label>Name <input name="name" maxlength="64" required value="{{ profile.name }}"></label>
+      <label>Language
+        <select name="locale">
+          <option value="en" {% if profile.locale == 'en' %}selected{% endif %}>English</option>
+          <option value="id" {% if profile.locale == 'id' %}selected{% endif %}>Bahasa Indonesia</option>
+        </select>
+      </label>
+    </div>
+    <div class="form-row">
+      <label>Tone <input name="tone" maxlength="64" value="{{ profile.tone }}" placeholder="warm"></label>
+      <label>Voice reference <input name="voice_ref" maxlength="128" value="{{ profile.voice_ref }}" placeholder="Optional"></label>
+    </div>
+    <fieldset class="fieldset">
+      <legend>Character</legend>
+      <div class="scales">
+        {% for field, (low, high) in ends.items() %}
+        <label class="scale">
+          <span class="scale-head">{{ field|capitalize }} <span class="mono">saved {{ profile[field] }}</span></span>
+          <input type="range" name="{{ field }}" min="0" max="100" step="1" value="{{ profile[field] }}" aria-describedby="{{ field }}-ends">
+          <span class="scale-ends" id="{{ field }}-ends"><span>0 {{ low }}</span><span>{{ high }} 100</span></span>
+        </label>
+        {% endfor %}
+      </div>
+    </fieldset>
+    <label>What changed <input name="note" maxlength="200" placeholder="e.g. Friendlier in the mornings"></label>
+    <div class="actions"><button>Save as version {{ profile.version + 1 }}</button></div>
   </form>
-</section>
-<section class="card">
-  <h2>History</h2>
-  <table>
-    <tr><th>Version</th><th>Name</th><th>Language</th><th>Saved</th><th>Note</th><th></th></tr>
-    {% for p in history %}
-    <tr>
-      <td>{{ p.version }}</td><td>{{ p.name }}</td><td>{{ p.locale }}</td><td>{{ label(p.created_at, owner.timezone) }}</td><td>{{ p.note }}</td>
-      <td>{% if p.version != profile.version %}
+
+  <aside class="panel" aria-labelledby="hist-h">
+    <h2 id="hist-h">History</h2>
+    <ol class="history">
+      {% for p in history %}
+      <li class="{{ 'current' if p.version == profile.version }}">
+        <div class="v">v{{ p.version }} · {{ when(p.created_at, owner.timezone) }}</div>
+        <div class="n">{{ p.name }} · {{ 'English' if p.locale == 'en' else 'Bahasa Indonesia' }}</div>
+        {% if p.note %}<div class="d">{{ p.note }}</div>{% endif %}
+        {% if p.version != profile.version %}
         <form method="post" action="/identity/rollback/{{ p.version }}" class="inline">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Restore</button>
-        </form>{% endif %}</td>
-    </tr>
-    {% endfor %}
-  </table>
-</section>
+          <input type="hidden" name="csrf" value="{{ csrf }}"><button class="text">Restore this version</button>
+        </form>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ol>
+  </aside>
+</div>
 {% endblock %}

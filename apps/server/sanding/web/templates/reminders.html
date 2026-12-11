@@ -1,51 +1,95 @@
 {% extends "base.html" %}
 {% block title %}Reminders{% endblock %}
 {% block content %}
-<h1>Reminders</h1>
-<section class="card">
-  <h2>{% if editing %}Edit reminder{% else %}New reminder{% endif %}</h2>
-  <form method="post" action="{% if editing %}/reminders/{{ editing.id }}{% else %}/reminders{% endif %}" class="form-grid">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label class="wide">Title <input name="title" maxlength="200" required value="{{ editing.title if editing else '' }}"></label>
-    <label>When ({{ owner.timezone }}) <input type="datetime-local" name="due_local" required value="{{ input_value(editing.next_due_at or editing.first_due_at, owner.timezone) if editing else '' }}"></label>
-    <label>Repeats
-      <select name="recurrence">
-        {% for value, text in [('none','Does not repeat'),('daily','Every day'),('weekdays','Every weekday'),('weekly','Every week')] %}
-        <option value="{{ value }}" {% if editing and editing.recurrence == value %}selected{% endif %}>{{ text }}</option>
-        {% endfor %}
-      </select>
-    </label>
-    <label class="wide">Notes (console only) <textarea name="notes" maxlength="2000" rows="2">{{ editing.notes if editing else '' }}</textarea></label>
-    <label class="check"><input type="checkbox" name="speak_in_quiet_hours" {% if editing and editing.speak_in_quiet_hours %}checked{% endif %}> Allow during quiet hours</label>
-    <div class="wide actions">
-      <button>{% if editing %}Save{% else %}Add reminder{% endif %}</button>
-      {% if editing %}<a href="/reminders">Cancel editing</a>{% endif %}
-    </div>
-  </form>
-</section>
+{% set tz = owner.timezone %}
+{% set active = reminders|selectattr('status', 'equalto', 'active')|list %}
+{% set archived = reminders|rejectattr('status', 'equalto', 'active')|list %}
+<header class="page-head">
+  <div>
+    <h1>Reminders</h1>
+    <p class="lead">Kept on your server and recorded on time, even while the robot is offline. Times are in {{ tz }} ({{ zone(tz) }}).</p>
+  </div>
+</header>
 
-<section class="card">
-  <h2>All reminders</h2>
-  {% if reminders %}
-  <table>
-    <tr><th>Title</th><th>Next</th><th>Repeats</th><th>Status</th><th></th></tr>
-    {% for r in reminders %}
-    <tr>
-      <td>{{ r.title }}</td>
-      <td>{{ label(r.next_due_at, owner.timezone) }}</td>
-      <td>{{ r.recurrence }}</td>
-      <td><span class="tag {{ r.status }}">{{ r.status }}</span></td>
-      <td class="row-actions">
-        {% if r.status != 'cancelled' %}
+<div class="split">
+  <section class="composer" aria-labelledby="composer-h">
+    <h2 id="composer-h">{% if editing %}Edit reminder{% else %}New reminder{% endif %}</h2>
+    <form method="post" action="{% if editing %}/reminders/{{ editing.id }}{% else %}/reminders{% endif %}" class="form-stack">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>What <input name="title" maxlength="200" required placeholder="Call the bank" value="{{ editing.title if editing else '' }}"></label>
+      <label>When <input type="datetime-local" name="due_local" required value="{{ edit_value(editing, tz) if editing else '' }}"></label>
+      {% if editing %}<input type="hidden" name="shown_due" value="{{ edit_value(editing, tz) }}"><input type="hidden" name="shown_recurrence" value="{{ editing.recurrence }}">{% endif %}
+      <label>Repeats
+        <select name="recurrence">
+          {% for value, text in RECURRENCE_TEXT.items() %}
+          <option value="{{ value }}" {% if editing and editing.recurrence == value %}selected{% endif %}>{{ 'Does not repeat' if value == 'none' else text }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>Notes <span class="hint">Only shown here, never sent to the robot.</span>
+        <textarea name="notes" maxlength="2000" rows="3">{{ editing.notes if editing else '' }}</textarea>
+      </label>
+      <fieldset class="fieldset">
+        <legend>Robot</legend>
+        <label class="check"><input type="checkbox" name="speak_in_quiet_hours" {% if editing and editing.speak_in_quiet_hours %}checked{% endif %}>
+          <span>May be said during quiet hours<span class="hint">Otherwise the robot only counts it at night.</span></span></label>
+        <label class="check"><input type="checkbox" name="hide_from_robot" {% if editing and not editing.robot_visible %}checked{% endif %}>
+          <span>Keep private from the robot<span class="hint">Never leaves this server.</span></span></label>
+      </fieldset>
+      <div class="actions">
+        <button>{% if editing %}Save changes{% else %}Add reminder{% endif %}</button>
+        {% if editing %}<a class="btn quiet" href="/reminders">Discard</a>{% endif %}
+      </div>
+    </form>
+  </section>
+
+  <section aria-labelledby="list-h">
+    <div class="section-title"><h2 id="list-h">Scheduled</h2><span class="count">{{ active|length }}</span></div>
+    {% for r in active %}
+    <div class="list-row{% if editing and editing.id == r.id %} editing{% endif %}">
+      <div>
+        <div class="title">{{ r.title }}</div>
+        <div class="sub">
+          <span class="time">{{ when(r.next_due_at, tz) }}</span>
+          <span>{{ RECURRENCE_TEXT[r.recurrence] }}</span>
+          {% if r.speak_in_quiet_hours %}<span class="flag quiet">quiet hours ok</span>{% endif %}
+          {% if not r.robot_visible %}<span class="flag private">private</span>{% endif %}
+        </div>
+      </div>
+      <div class="row-actions">
         <a href="/reminders/{{ r.id }}">Edit</a>
-        <form method="post" action="/reminders/{{ r.id }}/cancel" class="inline">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><button class="link danger">Cancel</button>
-        </form>
-        {% endif %}
-      </td>
-    </tr>
+        <details class="confirm">
+          <summary>Cancel</summary>
+          <div class="confirm-box">
+            <p>Cancel “{{ r.title|truncate(40) }}”{% if r.recurrence != 'none' %} and all future repeats{% endif %}? This can't be undone.</p>
+            <form method="post" action="/reminders/{{ r.id }}/cancel" class="inline">
+              <input type="hidden" name="csrf" value="{{ csrf }}"><button class="danger small">Cancel reminder</button>
+            </form>
+          </div>
+        </details>
+      </div>
+    </div>
+    {% else %}
+    <p class="empty">No reminders scheduled. Add your first one with the form{% if not editing %} on the left{% endif %}.</p>
     {% endfor %}
-  </table>
-  {% else %}<p class="muted">No reminders yet.</p>{% endif %}
-</section>
+
+    {% if archived %}
+    <details class="archive">
+      <summary>Finished and cancelled ({{ archived|length }})</summary>
+      {% for r in archived %}
+      <div class="list-row">
+        <div>
+          <div class="title">{{ r.title }}</div>
+          <div class="sub"><span class="time">{{ when(r.first_due_at, tz) }}</span><span>{{ RECURRENCE_TEXT[r.recurrence] }}</span></div>
+        </div>
+        <div class="row-actions">
+          {% if r.status == 'completed' %}<a href="/reminders/{{ r.id }}">Reschedule</a>{% endif %}
+          <span class="tag {{ r.status }}">{{ r.status }}</span>
+        </div>
+      </div>
+      {% endfor %}
+    </details>
+    {% endif %}
+  </section>
+</div>
 {% endblock %}

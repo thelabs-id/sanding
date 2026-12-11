@@ -38,6 +38,10 @@ class Owner(Base):
     quiet_start: Mapped[time] = mapped_column(Time, default=time(22, 0), nullable=False)
     quiet_end: Mapped[time] = mapped_column(Time, default=time(7, 0), nullable=False)
     robot_reminder_access: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # When the owner confirmed reviewing the vendor's data terms before enabling robot access (SECURITY.md).
+    robot_access_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Bumped on logout, password change and MFA reset; sessions carrying an older epoch are rejected.
+    session_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     failed_logins: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created()
@@ -96,10 +100,15 @@ class Reminder(Base):
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), nullable=False)
     first_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # The local time of day the owner typed. Kept separately because a time inside a DST gap
+    # cannot be recovered from the normalized UTC instant.
+    anchor_time: Mapped[time | None] = mapped_column(Time)
     recurrence: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
     speak_in_quiet_hours: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Whether the robot tool may return this reminder's title and time to the vendor agent.
+    robot_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 

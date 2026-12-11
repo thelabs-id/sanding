@@ -5,6 +5,7 @@
   python -m sanding.cli set-password USERNAME
   python -m sanding.cli unlock USERNAME
   python -m sanding.cli generate-keys
+  python -m sanding.cli post-restore
 
 Passwords are read from the terminal (or SANDING_NEW_PASSWORD for automation).
 The TOTP secret is printed once; add it to an authenticator app.
@@ -16,6 +17,7 @@ import os
 import secrets
 import sys
 
+import qrcode
 from cryptography.fernet import Fernet
 from sqlalchemy import select
 
@@ -34,13 +36,21 @@ def read_password() -> str:
 
 
 def show_totp(secret: str, username: str) -> None:
-    print("\nAdd this account to your authenticator app (shown once):")
-    print(f"  Secret key: {secret}")
-    print(f"  URI:        {security.provisioning_uri(secret, username)}\n")
+    uri = security.provisioning_uri(secret, username)
+    print("\nSet up your authenticator app (shown once):")
+    print("  Scan this QR code with Google Authenticator, Microsoft Authenticator, 1Password or similar.\n")
+    qr = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(uri)
+    qr.print_ascii(invert=True)
+    print("\n  Or add it by hand: choose 'Enter a setup key', account name 'Sanding',")
+    print("  type 'Time based', and this key:\n")
+    print(f"      {secret}\n")
+    print("  Then sign in with your password and the 6-digit code the app shows.\n")
 
 
-def find(session, username: str) -> Owner:
-    owner = session.scalar(select(Owner).where(Owner.username == username))
+def find(session, username: str, lock: bool = False) -> Owner:
+    query = select(Owner).where(Owner.username == username)
+    owner = session.scalar(query.with_for_update() if lock else query)
     if owner is None:
         sys.exit(f"No owner named {username!r}.")
     return owner
@@ -55,6 +65,9 @@ def main() -> None:
     for name in ("reset-mfa", "set-password", "unlock"):
         sub.add_parser(name).add_argument("username")
     sub.add_parser("generate-keys")
+    restore = sub.add_parser("post-restore", help="run after restoring a backup, before starting api and mcp")
+    restore.add_argument("--keep-credentials", action="store_true",
+                         help="keep restored passwords and authenticator secrets (only if none changed since the snapshot)")
     args = parser.parse_args()
 
     if args.command == "generate-keys":
@@ -62,30 +75,80 @@ def main() -> None:
         print(f"SANDING_DATA_KEY={Fernet.generate_key().decode()}")
         return
 
+    if args.command == "post-restore":
+        post_restore(keep_credentials=args.keep_credentials)
+        return
+
+    # Prompt before opening a transaction, so no row lock is held while waiting for the operator.
+    new_hash = security.hash_password(read_password()) if args.command in ("create-owner", "set-password") else None
     with session_scope() as session:
         if args.command == "create-owner":
             if session.scalar(select(Owner).where(Owner.username == args.username)):
                 sys.exit("That owner already exists.")
-            password_hash = security.hash_password(read_password())
             secret = security.new_totp_secret()
-            services.create_owner(session, args.username, password_hash, security.encrypt_secret(secret), args.timezone)
+            services.create_owner(session, args.username, new_hash, security.encrypt_secret(secret), args.timezone)
             show_totp(secret, args.username)
             print(f"Owner {args.username!r} created with a personal workspace.")
             return
-        owner = find(session, args.username)
+        owner = find(session, args.username, lock=True)
         if args.command == "reset-mfa":
             secret = security.new_totp_secret()
             owner.totp_secret_enc, owner.totp_last_step = security.encrypt_secret(secret), 0
+            security.revoke_sessions(owner)
             services.audit(session, actor="system", action="auth.mfa_reset", owner_id=owner.id)
             show_totp(secret, owner.username)
         elif args.command == "set-password":
-            owner.password_hash = security.hash_password(read_password())
+            owner.password_hash = new_hash
+            security.revoke_sessions(owner)
             services.audit(session, actor="system", action="auth.password_set", owner_id=owner.id)
-            print("Password updated.")
+            print("Password updated. Every session was signed out.")
         elif args.command == "unlock":
             security.record_success(owner)
             services.audit(session, actor="system", action="auth.unlock", owner_id=owner.id)
             print("Login lock cleared.")
+
+
+UNUSABLE_PASSWORD = "!reset-required"  # not an Argon2 hash: verification always fails
+
+
+def schema_is_current(session) -> bool:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import text
+
+    head = ScriptDirectory.from_config(Config(os.environ.get("SANDING_ALEMBIC_INI", "/app/alembic.ini"))).get_current_head()
+    return session.execute(text("select version_num from alembic_version")).scalar() == head
+
+
+def post_restore(keep_credentials: bool = False) -> None:
+    """After restoring a backup: nothing revoked or rotated after the snapshot may come back.
+
+    Signs out every session (including cookies issued before the snapshot), turns off robot
+    access with its approval, and - unless the operator confirms no credential changed since the
+    snapshot - disables the restored password and authenticator secret, so the owner sets new
+    ones with set-password and reset-mfa.
+    """
+    with session_scope() as session:
+        if not schema_is_current(session):
+            sys.exit("The restored database is not at the current schema. Run the migrate service "
+                     "(alembic upgrade head) first, then run post-restore again.")
+        owners = list(session.scalars(select(Owner).with_for_update()))
+        for owner in owners:
+            # A random epoch matches no cookie issued before or after the snapshot.
+            owner.session_epoch = secrets.randbelow(2**29) + 2**30  # headroom below 2**31
+            owner.robot_reminder_access, owner.robot_access_approved_at = False, None
+            if not keep_credentials:
+                owner.password_hash = UNUSABLE_PASSWORD
+                owner.totp_secret_enc = security.encrypt_secret(security.new_totp_secret())  # never shown
+                owner.totp_last_step = 0
+            services.audit(session, actor="system", action="ops.post_restore", owner_id=owner.id,
+                           credentials_reset=not keep_credentials)
+    print(f"Signed out every session and turned off robot access for {len(owners)} owner(s).")
+    if keep_credentials:
+        print("Passwords and authenticator secrets were kept as restored.")
+    else:
+        print("Restored passwords and authenticator secrets were disabled. For each owner run:\n"
+              "  python -m sanding.cli set-password <username>\n  python -m sanding.cli reset-mfa <username>")
 
 
 if __name__ == "__main__":

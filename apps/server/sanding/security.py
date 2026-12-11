@@ -13,6 +13,7 @@ from .config import settings
 from .scheduling import utcnow
 
 MAX_FAILED_LOGINS = 5
+MAX_PASSWORD = 1024  # the console accepts at most this many characters
 LOCKOUT = timedelta(minutes=15)
 _hasher = PasswordHasher()
 # A real hash to compare against when the username is unknown, so both paths cost the same.
@@ -20,8 +21,8 @@ _DUMMY_HASH = _hasher.hash(secrets.token_urlsafe(16))
 
 
 def hash_password(password: str) -> str:
-    if len(password) < 12:
-        raise ValueError("Password must be at least 12 characters.")
+    if not 12 <= len(password) <= MAX_PASSWORD:
+        raise ValueError(f"Password must be 12-{MAX_PASSWORD} characters.")
     return _hasher.hash(password)
 
 
@@ -61,7 +62,7 @@ def provisioning_uri(secret: str, username: str) -> str:
 def verify_totp(owner, code: str, now: float | None = None) -> bool:
     """Accept the current or adjacent 30 s step once; reject reuse of an accepted step."""
     code = (code or "").strip().replace(" ", "")
-    if not (code.isdigit() and len(code) == 6):
+    if not (code.isascii() and code.isdigit() and len(code) == 6):
         return False
     totp = pyotp.TOTP(decrypt_secret(owner.totp_secret_enc))
     now = _time.time() if now is None else now
@@ -87,3 +88,8 @@ def record_failure(owner) -> None:
 def record_success(owner) -> None:
     owner.failed_logins = 0
     owner.locked_until = None
+
+
+def revoke_sessions(owner) -> None:
+    """Invalidate every issued console session and pending MFA step for this owner."""
+    owner.session_epoch += 1

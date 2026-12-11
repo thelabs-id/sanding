@@ -1,19 +1,52 @@
 {% extends "base.html" %}
 {% block title %}Settings{% endblock %}
 {% block content %}
-<h1>Settings</h1>
-<section class="card">
-  <form method="post" action="/settings" class="form-grid">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Timezone <input name="timezone" required value="{{ owner.timezone }}"></label>
-    <label>Quiet hours start <input type="time" name="quiet_start" required value="{{ owner.quiet_start.strftime('%H:%M') }}"></label>
-    <label>Quiet hours end <input type="time" name="quiet_end" required value="{{ owner.quiet_end.strftime('%H:%M') }}"></label>
-    <fieldset class="wide">
-      <legend>Robot access</legend>
-      <label class="check"><input type="checkbox" name="robot_reminder_access" {% if owner.robot_reminder_access %}checked{% endif %}> Let the robot read my reminders</label>
-      <p class="muted small">When on, the factory XiaoZhi agent can request the titles and times of reminders due now and in the next 7 days. They are then processed by the vendor's cloud service under its terms. Notes are never shared. Review the vendor's terms, processing location and retention before turning this on for personal data.</p>
-    </fieldset>
-    <div class="wide actions"><button>Save settings</button></div>
-  </form>
-</section>
+<header class="page-head">
+  <div><h1>Settings</h1><p class="lead">Time, quiet hours and what the robot may read.</p></div>
+</header>
+<form method="post" action="/settings" class="settings">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+
+  <section class="setting">
+    <div><h2>Time</h2><p class="explain">Reminders are shown and scheduled in this timezone.</p></div>
+    <label>Timezone
+      <input name="timezone" required list="zones" value="{{ owner.timezone }}" autocomplete="off" spellcheck="false">
+      <datalist id="zones">{% for z in ['Asia/Jakarta','Asia/Makassar','Asia/Jayapura','Asia/Singapore','Asia/Tokyo','Europe/London','America/New_York','UTC'] %}<option value="{{ z }}">{% endfor %}</datalist>
+    </label>
+  </section>
+
+  <section class="setting">
+    <div><h2>Quiet hours</h2><p class="explain">The robot names only reminders you allowed for quiet hours; the rest are counted, never read out.</p></div>
+    <div class="form-row">
+      <label>From <input type="time" name="quiet_start" required value="{{ owner.quiet_start.strftime('%H:%M') }}"></label>
+      <label>Until <input type="time" name="quiet_end" required value="{{ owner.quiet_end.strftime('%H:%M') }}"></label>
+    </div>
+  </section>
+
+  <section class="setting" id="robot">
+    <div><h2>Robot access</h2><p class="explain">The factory XiaoZhi agent asks Sanding when you ask the robot about your reminders.</p></div>
+    <div class="form-stack">
+      <label class="check switch-row">
+        <span>Let the robot read my reminders<span class="hint">Titles and times due now and in the next 7 days. Never notes, never reminders marked private.</span></span>
+        <input type="checkbox" class="switch" name="robot_reminder_access" {% if owner.robot_reminder_access %}checked{% endif %}>
+      </label>
+      {% if owner.robot_access_approved_at %}
+      <p class="callout approved">You approved sharing {{ phrase(owner.robot_access_approved_at, owner.timezone) }}. Turning access off withdraws the approval.</p>
+      {% else %}
+      <div class="callout">
+        <p>Reminder titles you share are processed by the robot vendor's cloud service under its own terms. Check its terms, processing location and retention first.</p>
+        <label class="check"><input type="checkbox" name="robot_terms_reviewed">
+          <span>I've reviewed the vendor's terms and approve sharing reminder titles and times.</span></label>
+      </div>
+      {% endif %}
+    </div>
+  </section>
+
+  <section class="setting">
+    <div><h2>Account</h2><p class="explain">Signed in as {{ owner.username }}.</p></div>
+    <p class="meta">Change the password or authenticator from the server with <span class="mono">sanding.cli set-password</span> or <span class="mono">reset-mfa</span>; both sign out every session. Sign out also ends every session.</p>
+  </section>
+
+  <div class="actions save-bar"><button>Save settings</button></div>
+</form>
 {% endblock %}
