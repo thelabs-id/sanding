@@ -12,12 +12,12 @@ import logging
 import sys
 from datetime import timedelta
 
-from sqlalchemy import exists, select
+from sqlalchemy import exists, func, select
 
 from . import memory, services
 from .config import settings
 from .db import session_scope
-from .models import Memory, Owner, Reminder
+from .models import AuditEvent, Memory, Owner, Reminder
 from .scheduling import in_quiet_hours, utcnow
 from .timefmt import label
 
@@ -119,6 +119,14 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
             services.audit(session, outcome="denied", reason="access_disabled", **common, **fields)
             return {"available": False, "saved": False,
                     "message": "Robot access to Sanding preferences is turned off. The owner can enable it in the Sanding console."}
+        # A daily allowance counted from accepted calls, whatever they matched: unlike a cap on
+        # waiting rows, it cannot reveal whether a guess matched a memory the robot cannot read.
+        used = session.scalar(select(func.count()).select_from(AuditEvent).where(
+            AuditEvent.owner_id == owner.id, AuditEvent.action == f"tool.{REMEMBER}", AuditEvent.outcome == "ok",
+            AuditEvent.at > utcnow() - timedelta(days=1))) or 0
+        if used >= memory.MAX_ROBOT_SUGGESTIONS_PER_DAY:
+            services.audit(session, outcome="rejected", reason="daily_limit", **common, **fields)
+            return {"saved": False, "message": "Not saved: the robot has suggested enough preferences for today."}
         if not isinstance(preference, str):
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": "Pass the preference as one short sentence."}

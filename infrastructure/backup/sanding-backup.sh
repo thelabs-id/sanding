@@ -40,7 +40,7 @@ for _ in $(seq 1 120); do [ -s "$check_status" ] && break; sleep 1; done  # wait
 mv "$target.partial" "$target"
 # Checksum by file name only, so the pair can be verified wherever it is downloaded.
 (cd "$BACKUP_DIR" && sha256sum "$(basename "$target")" > "$(basename "$target").sha256")
-ledger_copy="$BACKUP_DIR/sanding-$stamp.ledger.age"
+ledger_copy="$BACKUP_DIR/sanding-$(date -u +%Y%m%dT%H%M%S%NZ).ledger.age"  # same format as the sync copies
 if [ -f "$LEDGER" ]; then
   age --encrypt --recipients-file "$RECIPIENTS" < "$LEDGER" > "$ledger_copy"
   (cd "$BACKUP_DIR" && sha256sum "$(basename "$ledger_copy")" > "$(basename "$ledger_copy").sha256")

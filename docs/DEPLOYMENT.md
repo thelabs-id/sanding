@@ -30,7 +30,9 @@ On a new install, **and before the first update that includes memory (migration 
 ```sh
 install -d -o 10001 -g 10001 -m 700 /var/lib/sanding/ledger
 [ -e /var/lib/sanding/ledger/memory-ledger.jsonl ] || install -o 10001 -g 10001 -m 600 /dev/null /var/lib/sanding/ledger/memory-ledger.jsonl
+sync -f /var/lib/sanding/ledger
 ```
+The application never creates the file itself, so its directory entry is durable before any deletion is recorded.
 Compose refuses to start `api` and `migrate` if the directory is missing; it never creates it as root. `/readyz` reports `"ledger": "unwritable"` if the file can't be written, and edits and deletions of memories are then refused.
 
 ```sh
@@ -79,9 +81,9 @@ chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
      docker compose exec -T postgres dropdb -U sanding sanding && docker compose exec -T postgres createdb -U sanding sanding
      age --decrypt -i <key> <backup>.dump.age | docker compose exec -T postgres pg_restore -U sanding -d sanding --no-owner --exit-on-error
      ```
-  2. If the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived, keep it. Otherwise download the offsite folder and install the newest verified copy: `infrastructure/backup/sanding-ledger-install.sh <key> <downloaded-folder>`. The script picks the newest `sanding-*.ledger.age` whose checksum matches, skipping incomplete pairs. It decrypts to a temporary file and checks every record, then replaces the ledger only after a complete, valid decryption. It also creates the ledger directory, which the next step's `migrate` container needs.
+  2. If the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived, keep it: post-restore then replays it precisely. Otherwise download the offsite folder and run `infrastructure/backup/sanding-ledger-install.sh <key> <downloaded-folder>`. The script decrypts every `sanding-*.ledger.age` whose checksum matches and checks that the copies are prefixes of one another. It installs the longest, after checking every record, and creates the ledger directory, which the next step's `migrate` container needs. It also leaves a `.from-copy` marker. Changes made after the newest copy may be missing, so post-restore then sends **every** restored memory back to the owner's review list. None reaches the robot until the owner confirms it again.
   3. Bring the restored schema up to date: `docker compose run --rm migrate` (runs `alembic upgrade head`).
-  4. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema or without the ledger (`--ledger-lost` overrides that only when every copy is gone). It purges memories deleted after the snapshot and sends memories edited after it back for review. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
+  4. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema or without the ledger (`--ledger-lost` overrides that only when every copy is gone). It purges memories deleted after the snapshot and sends memories edited after it back for review, or all memories when the ledger came from a copy. Afterwards, remove the `memory-ledger.jsonl.from-copy` marker it names. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
   5. Unless you kept them, set new credentials: `docker compose run --rm -it migrate python -m sanding.cli set-password <username>` and `... reset-mfa <username>`.
   6. Start the services and verify identity, reminders and memory in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
 

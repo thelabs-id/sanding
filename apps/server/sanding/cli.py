@@ -146,8 +146,10 @@ def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> N
         if not schema_is_current(session):
             sys.exit("The restored database is not at the current schema. Run the migrate service "
                      "(alembic upgrade head) first, then run post-restore again.")
-        reapplied = memory.apply_ledger(session, entries)
+        from_copy = memory.copy_marker(ledger).exists() or ledger_lost
+        reapplied = memory.apply_ledger(session, entries, quarantine_all=from_copy)
         services.audit(session, actor="system", action="ops.ledger_reapplied", ledger_entries=len(entries),
+                       ledger_from_copy=from_copy,
                        ledger_lines_skipped=skipped,
                        ledger_lost=ledger_lost and not entries, **reapplied)
         owners = list(session.scalars(select(Owner).with_for_update()))
@@ -162,8 +164,11 @@ def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> N
                 owner.totp_last_step = 0
             services.audit(session, actor="system", action="ops.post_restore", owner_id=owner.id,
                            credentials_reset=not keep_credentials)
-    print(f"Memory ledger: {len(entries)} entries ({skipped} unreadable lines skipped); purged {reapplied['purged']} deleted memories, "
-          f"{reapplied['flagged_for_review']} edited after the snapshot sent back for review.")
+    print(f"Memory ledger: {len(entries)} entries ({skipped} torn lines skipped); purged {reapplied['purged']} deleted memories, "
+          f"{reapplied['flagged_for_review']} sent back for the owner's review.")
+    if from_copy:
+        print("The ledger came from a copy, so changes after it may be missing: every memory now waits for the owner's "
+              f"review and none reaches the robot before that. Once the console works, remove {memory.copy_marker(ledger)}.")
     print(f"Signed out every session and turned off robot access for {len(owners)} owner(s).")
     if keep_credentials:
         print("Passwords and authenticator secrets were kept as restored.")

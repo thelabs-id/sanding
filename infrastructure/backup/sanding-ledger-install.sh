@@ -1,62 +1,93 @@
 #!/usr/bin/env bash
-# Install a memory deletion ledger copy before post-restore, only once it verifies completely.
+# Install the memory deletion ledger from backup copies before post-restore (run as root).
 #   sanding-ledger-install.sh IDENTITY_FILE COPY.ledger.age|DIRECTORY
-# Given a directory (for example the downloaded offsite folder), it uses the NEWEST
-# sanding-*.ledger.age whose checksum sidecar matches, skipping incomplete pairs.
-# Decryption goes to a temporary file; every record is checked with the same rules as replay;
-# only then does the copy replace the live ledger (atomic rename).
+#
+# The live ledger is append-only, so every copy is a prefix of it. From a directory (for example
+# the downloaded offsite folder) this decrypts every copy whose checksum sidecar matches, checks
+# that they are prefixes of one another, and installs the longest, i.e. the most complete.
+# Records are checked with the same rules as replay. The ledger is replaced atomically, and a
+# marker tells post-restore that it came from a copy, so changes made after the newest copy may
+# be missing: post-restore then sends every restored memory back for the owner's review.
 set -euo pipefail
 identity=${1:?usage: sanding-ledger-install.sh IDENTITY_FILE COPY.ledger.age|DIRECTORY}
 source=${2:?usage: sanding-ledger-install.sh IDENTITY_FILE COPY.ledger.age|DIRECTORY}
 target=${LEDGER:-/var/lib/sanding/ledger/memory-ledger.jsonl}
-
-verified() {  # the sidecar exists and names this file's exact hash
-  local file=$1 expected actual
-  [ -f "$file.sha256" ] || return 1
-  expected=$(cut -d' ' -f1 "$file.sha256")
-  actual=$(sha256sum "$file" | cut -d' ' -f1)
-  [ -n "$expected" ] && [ "$expected" = "$actual" ]
-}
-
-if [ -d "$source" ]; then
-  copy=""
-  for candidate in $(ls -1 "$source"/sanding-*.ledger.age 2>/dev/null | sort -r); do
-    if verified "$candidate"; then copy=$candidate; break; fi
-    echo "skipping $candidate: checksum missing or wrong" >&2
-  done
-  [ -n "$copy" ] || { echo "no verified ledger copy in $source" >&2; exit 1; }
-else
-  copy=$source
-  verified "$copy" || { echo "checksum mismatch for $copy" >&2; exit 1; }
-fi
-echo "using $copy"
 umask 077
 install -d -o 10001 -g 10001 -m 700 "$(dirname "$target")"
-tmp=$(mktemp "$(dirname "$target")/.install.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
-age --decrypt --identity "$identity" "$copy" > "$tmp"   # set -e: a failed decrypt stops here
-python3 - "$tmp" <<'PY'
-import json, sys, uuid
-torn = 0
-lines = open(sys.argv[1]).read().splitlines()
-for number, line in enumerate(lines, 1):
-    if not line.strip():
+exec python3 - "$identity" "$source" "$target" <<'PY'
+import glob, hashlib, json, os, subprocess, sys, tempfile, uuid
+
+identity, source, target = sys.argv[1:4]
+
+
+def verified(path):
+    sidecar = path + ".sha256"
+    if not os.path.isfile(sidecar):
+        return False
+    expected = open(sidecar).read().split()[:1]
+    actual = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    return expected == [actual]
+
+
+def check(plaintext, name):
+    torn = 0
+    for number, line in enumerate(plaintext.decode().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            torn += 1  # a write that crashed before its database change committed
+            continue
+        try:  # the same rules as sanding.memory.check_entry
+            assert isinstance(entry, dict) and entry.get("op") in ("delete", "edit")
+            uuid.UUID(str(entry["id"]))
+            if entry["op"] == "edit":
+                uuid.UUID(str(entry["revision"]))
+        except Exception:
+            sys.exit(f"{name}: line {number} is not a valid ledger record; nothing installed")
+    return torn
+
+
+paths = sorted(glob.glob(os.path.join(source, "sanding-*.ledger.age"))) if os.path.isdir(source) else [source]
+copies = []
+for path in paths:
+    if not verified(path):
+        print(f"skipping {path}: checksum missing or wrong", file=sys.stderr)
         continue
-    try:
-        entry = json.loads(line)
-    except ValueError:
-        torn += 1  # a write that crashed before its database change committed
-        continue
-    try:  # the same rules as sanding.memory.check_entry
-        assert isinstance(entry, dict) and entry.get("op") in ("delete", "edit")
-        uuid.UUID(str(entry["id"]))
-        if entry["op"] == "edit":
-            uuid.UUID(str(entry["revision"]))
-    except Exception:
-        sys.exit(f"line {number} is not a valid ledger record; not installing this copy")
-print(f"{len(lines)} lines, {torn} torn")
+    result = subprocess.run(["age", "--decrypt", "--identity", identity, path], capture_output=True)
+    if result.returncode != 0:
+        sys.exit(f"{path}: decryption failed; nothing installed")
+    copies.append((len(result.stdout), path, result.stdout))
+if not copies:
+    sys.exit("no verified ledger copy found; nothing installed")
+copies.sort()
+size, chosen, plaintext = copies[-1]
+for _, path, other in copies:
+    if not plaintext.startswith(other):
+        sys.exit(f"{path} is not a prefix of {chosen}: the copies disagree; nothing installed")
+torn = check(plaintext, chosen)
+directory = os.path.dirname(target)
+marker = target + ".from-copy"
+with open(marker, "w") as handle:  # first, so an installed copy is never mistaken for the live file
+    handle.write(f"{os.path.basename(chosen)}\n")
+os.chown(marker, 10001, 10001)
+fd, tmp = tempfile.mkstemp(dir=directory, prefix=".install.")
+try:
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(plaintext)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chown(tmp, 10001, 10001)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+except BaseException:
+    os.unlink(tmp)
+    raise
+dir_fd = os.open(directory, os.O_RDONLY)
+os.fsync(dir_fd)
+os.close(dir_fd)
+lines = plaintext.count(b"\n")
+print(f"installed {os.path.basename(chosen)} ({lines} lines, {torn} torn) from {len(copies)} verified copies")
+print("post-restore will send every restored memory back for review, because changes after this copy may be missing")
 PY
-chown 10001:10001 "$tmp"; chmod 600 "$tmp"
-mv "$tmp" "$target"
-trap - EXIT
-echo "ledger installed at $target"

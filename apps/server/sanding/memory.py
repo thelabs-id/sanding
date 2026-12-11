@@ -27,7 +27,7 @@ from .scheduling import utcnow
 from .services import NotFound, audit, lock_owner, personal_workspace
 
 MAX_TEXT = 280
-MAX_PENDING_FROM_ROBOT = 20
+MAX_ROBOT_SUGGESTIONS_PER_DAY = 20  # counted from the audit trail: every accepted call uses one
 TOP_K = 8  # MEMORY.md: proposed initial top-k
 DEFAULT_LEDGER = "/var/lib/sanding/ledger/memory-ledger.jsonl"
 
@@ -65,9 +65,15 @@ def ledger_path() -> Path:
     return Path(os.environ.get("SANDING_LEDGER_PATH", DEFAULT_LEDGER))
 
 
+def copy_marker(path: Path | None = None) -> Path:
+    """Written by sanding-ledger-install.sh: the ledger came from a copy, not this host's live file."""
+    path = path or ledger_path()
+    return path.with_name(path.name + ".from-copy")
+
+
 def ledger_writable() -> bool:
     path = ledger_path()
-    return os.access(path if path.exists() else path.parent, os.W_OK)
+    return path.is_file() and os.access(path, os.W_OK)
 
 
 def _ledger_append(op: str, memory_id, version: int, revision=None) -> None:
@@ -78,8 +84,9 @@ def _ledger_append(op: str, memory_id, version: int, revision=None) -> None:
         record["revision"] = str(revision)
     data = (json.dumps(record) + "\n").encode()
     try:
-        created = not path.exists()
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        # Never created here: the file is provisioned at install time (its directory entry is durable),
+        # so no writer can commit before the entry itself is on disk.
+        fd = os.open(path, os.O_RDWR | os.O_APPEND)
         try:
             # One record at a time: the tail check and every partial write of a record happen under
             # an exclusive lock, so concurrent appends cannot interleave (released on close).
@@ -92,12 +99,6 @@ def _ledger_append(op: str, memory_id, version: int, revision=None) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        if created:
-            dir_fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
     except OSError as error:
         raise LedgerUnavailable("The deletion ledger is not writable, so nothing was changed. "
                                 "Check the ledger directory on the server (docs/DEPLOYMENT.md).") from error
@@ -138,7 +139,10 @@ def read_ledger(path: Path | None = None) -> tuple[list[dict], int]:
     return entries, skipped
 
 
-def apply_ledger(session: Session, entries: list[dict]) -> dict:
+def apply_ledger(session: Session, entries: list[dict], quarantine_all: bool = False) -> dict:
+    """Replay deletions and edits. With quarantine_all (the ledger came from an offsite copy, so
+    changes made after that copy may be missing), every remaining memory returns for review:
+    the robot sees none of them until the owner confirms each again."""
     deleted = {uuid.UUID(e["id"]) for e in entries if e.get("op") == "delete"}
     latest: dict[uuid.UUID, uuid.UUID] = {}
     for e in entries:  # file order is commit order for one memory: edits hold its row lock
@@ -146,8 +150,12 @@ def apply_ledger(session: Session, entries: list[dict]) -> dict:
             latest[uuid.UUID(e["id"])] = uuid.UUID(e["revision"])
     purged = len(session.execute(delete(Memory).where(Memory.id.in_(deleted)).returning(Memory.id)).all()) if deleted else 0
     flagged = 0
-    for memory in session.scalars(select(Memory).where(Memory.id.in_(latest))) if latest else ():
-        if memory.revision != latest[memory.id]:
+    if quarantine_all:
+        rows = session.scalars(select(Memory))
+    else:
+        rows = session.scalars(select(Memory).where(Memory.id.in_(latest))) if latest else ()
+    for memory in rows:
+        if quarantine_all or memory.revision != latest[memory.id]:
             memory.status, memory.review_reason = "candidate", "restore"
             flagged += 1
     return {"purged": purged, "flagged_for_review": flagged}
@@ -217,13 +225,6 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
     text = clean_text(text, source)
     lock_owner(session, owner)  # serializes the duplicate and pending-limit checks
     workspace = personal_workspace(session, owner)
-    if source == "robot":
-        # Before the duplicate check, so a full queue answers the same whether or not the text
-        # matches a memory the robot cannot see.
-        pending = session.scalar(select(func.count()).select_from(Memory).where(
-            *_scope(owner, workspace), Memory.status == "candidate", Memory.source_type == "robot")) or 0
-        if pending >= MAX_PENDING_FROM_ROBOT:
-            raise ValueError("Too many preferences are already waiting for review.")
     existing = session.scalar(select(Memory).where(*_scope(owner, workspace), _same_text(text))
                               .with_for_update().execution_options(populate_existing=True))
     if existing is not None:

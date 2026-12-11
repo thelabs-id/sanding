@@ -44,7 +44,7 @@
         <div>
           <div class="title">{{ m.text }}</div>
           <div class="sub">
-            <span>{% if m.review_reason == 'restore' %}Changed after the backup that was restored; check it{% else %}Suggested by the robot{% endif %}</span>
+            <span>{% if m.review_reason == 'restore' %}Restored from a backup; it may have been changed or deleted since. Check it{% else %}Suggested by the robot{% endif %}</span>
             <span class="time">{{ when(m.created_at, tz) }}</span>
             {% if not m.robot_visible %}<span class="flag private">private</span>{% endif %}
           </div>
