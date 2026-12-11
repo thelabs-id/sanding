@@ -219,3 +219,22 @@ def test_cli_module_runs_as_a_script():
     import sys
     result = subprocess.run([sys.executable, "-m", "sanding.cli", "--help"], capture_output=True, text=True)
     assert result.returncode == 0 and "post-restore" in result.stdout
+
+
+def test_title_only_edit_through_the_form_keeps_the_schedule(client, session):
+    from sanding.models import Reminder
+    make_owner(session)
+    login(client)
+    page = client.get("/reminders")
+    client.post("/reminders", data={"title": "Gym", "due_local": "2099-01-01T09:00", "recurrence": "weekly",
+                                    "csrf": csrf_of(page)})
+    reminder = session.scalars(__import__("sqlalchemy").select(Reminder)).one()
+    before = reminder.next_due_at
+    form = client.get(f"/reminders/{reminder.id}")
+    shown = re.search(r'name="shown_due" value="([^"]+)"', form.text).group(1)
+    client.post(f"/reminders/{reminder.id}", data={"title": "Gym, legs", "due_local": shown, "recurrence": "weekly",
+                                                   "shown_due": shown, "shown_recurrence": "weekly",
+                                                   "csrf": csrf_of(form)})
+    session.expire_all()
+    reminder = session.get(Reminder, reminder.id)
+    assert reminder.title == "Gym, legs" and reminder.next_due_at == before

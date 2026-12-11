@@ -357,11 +357,13 @@ def edit_reminder_form(request: Request, reminder_id: str, owner=Depends(current
 @app.post("/reminders/{reminder_id}")
 def edit_reminder(request: Request, reminder_id: str, title: str = Form(""), notes: str = Form(""),
                   due_local: str = Form(""), recurrence: str = Form("none"), speak_in_quiet_hours: str = Form(""),
-                  hide_from_robot: str = Form(""), csrf: str = Form(""), owner=Depends(current_owner),
-                  session=Depends(db)):
+                  hide_from_robot: str = Form(""), shown_due: str = Form(""), shown_recurrence: str = Form(""),
+                  csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db)):
     check_csrf(request, csrf)
+    # The owner left the schedule exactly as the form showed it: keep it, whatever DST did to the display.
+    untouched = bool(shown_due) and due_local == shown_due and recurrence == shown_recurrence
     try:
-        services.update_reminder(session, owner, reminder_id, **_reminder_form(
+        services.update_reminder(session, owner, reminder_id, schedule_untouched=untouched, **_reminder_form(
             owner, title, notes, due_local, recurrence, speak_in_quiet_hours, hide_from_robot))
     except services.NotFound:
         raise HTTPException(404, "Reminder not found.")

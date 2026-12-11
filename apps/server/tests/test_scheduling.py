@@ -253,3 +253,20 @@ def test_edit_form_round_trip_inside_a_dst_gap_changes_nothing(session):
                              due_at=again, wall=again_wall, speak_in_quiet_hours=False)
     session.commit()
     assert reminder.anchor_time == wall and reminder.title == "Run fast"
+
+
+def test_edit_form_when_the_dst_gap_crosses_midnight(session):
+    from sanding.timefmt import edit_value
+    tz = "America/Nuuk"
+    owner = make_owner(session, tz=tz)
+    due_at, wall = services.parse_local_with_wall("2026-03-28T23:30", tz)  # in a gap that crosses midnight
+    reminder = services.create_reminder(session, owner, title="Call", notes="", recurrence="daily", due_at=due_at,
+                                        wall=wall, now=due_at - timedelta(days=1))
+    session.commit()
+    shown = edit_value(reminder, tz)
+    assert services.parse_local(shown, tz) == due_at  # the form names the same instant, never a day later
+    services.update_reminder(session, owner, reminder.id, title="Call home", notes="", recurrence="daily",
+                             due_at=services.parse_local(shown, tz), wall=services.parse_local_with_wall(shown, tz)[1],
+                             speak_in_quiet_hours=False, schedule_untouched=True)
+    session.commit()
+    assert reminder.next_due_at == due_at and reminder.anchor_time == wall and reminder.title == "Call home"

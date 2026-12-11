@@ -13,7 +13,7 @@
 | Microphone | Passed, owner-observed | Owner reported that Microphone Test passed. |
 | Speaker | Passed, owner-observed | Owner reported audible playback on the current firmware. |
 | Servo | Passed, owner-observed | Owner reported that Servo Test passed. This establishes basic movement, with local limits and stop behavior still to be tested on the selected route. |
-| Default wake word | Passed at close range, owner-observed | After an initial failure, the owner confirmed that “Hi, StackChan” activates the current firmware when spoken close to the device. Usable distance and repeatability are unmeasured. Recheck local wake on the selected Sanding firmware route. |
+| Default wake word | Passed at a distance on the factory firmware, owner-observed | After an initial failure, the owner confirmed that “Hi, StackChan” activates the current firmware when spoken close to the device. On 2026-12-11 the owner reported that the original factory firmware (the selected pilot route, ADR 0001) wakes on the spoken wake word without speaking close to the device. Exact distance, false starts and repeatability are unmeasured. |
 | Local interruption and reconnect | Pending | No stop result was reported. Test local mute and stop under network loss and reconnect on the selected Sanding route. |
 | Factory recovery | Procedure located, restore pending | M5Stack documents M5Burner recovery for the official K151. Verify availability of the matching image and recovery on the unit before changing firmware. |
 | Local HTTPS voice bench | Passed in WAV loopback | Windows localhost returned valid WAV for requests marked `en` and `id` over verified TLS. This run verified the STT, OpenRouter and TTS handoffs with simulated provider responses. |

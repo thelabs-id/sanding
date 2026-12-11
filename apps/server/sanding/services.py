@@ -168,7 +168,7 @@ def create_reminder(session: Session, owner: Owner, *, title: str, notes: str, d
 
 def update_reminder(session: Session, owner: Owner, reminder_id, *, title: str, notes: str, due_at: datetime,
                     recurrence: str, speak_in_quiet_hours: bool, robot_visible: bool = True,
-                    wall: time | None = None) -> Reminder:
+                    wall: time | None = None, schedule_untouched: bool = False) -> Reminder:
     """Edit and, if the schedule changed, reschedule.
 
     Due occurrences are cancelled only when the schedule changes, and never the one at the
@@ -179,12 +179,12 @@ def update_reminder(session: Session, owner: Owner, reminder_id, *, title: str, 
     if reminder.status == "cancelled":
         raise ValueError("A cancelled reminder cannot be edited.")
     title, notes = _validate_reminder(title, notes, recurrence)
-    if recurrence == "none" and due_at <= utcnow() - timedelta(minutes=1):
-        raise ValueError("A one-time reminder must be in the future.")
     from .scheduling import wall_time
-    unchanged = (reminder.status == "active" and due_at == reminder.next_due_at
-                 and recurrence == reminder.recurrence and reminder.timezone == owner.timezone
-                 and (wall is None or wall == wall_time(reminder)))
+    same_rules = reminder.status == "active" and recurrence == reminder.recurrence and reminder.timezone == owner.timezone
+    unchanged = same_rules and (schedule_untouched or (due_at == reminder.next_due_at
+                                                       and (wall is None or wall == wall_time(reminder))))
+    if not unchanged and recurrence == "none" and due_at <= utcnow() - timedelta(minutes=1):
+        raise ValueError("A one-time reminder must be in the future.")
     superseded = 0 if unchanged else cancel_open_occurrences(session, reminder, keep_at=due_at)
     reminder.title, reminder.notes = title, notes
     reminder.speak_in_quiet_hours, reminder.robot_visible = speak_in_quiet_hours, robot_visible

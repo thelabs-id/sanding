@@ -68,9 +68,14 @@ def edit_value(reminder, tz_name: str) -> str:
     from .scheduling import wall_time
 
     moment = reminder.next_due_at or reminder.first_due_at
+    normalized = input_value(moment, tz_name)
     if reminder.timezone != tz_name:
-        return input_value(moment, tz_name)
-    return f"{local(moment, tz_name):%Y-%m-%d}T{wall_time(reminder):%H:%M}"
+        return normalized
+    candidate = f"{local(moment, tz_name):%Y-%m-%d}T{wall_time(reminder):%H:%M}"
+    # Show the anchor only if it names this same instant; when a DST gap crosses midnight the
+    # normalized occurrence can fall on the next date, and date + anchor would be a different day.
+    typed = datetime.fromisoformat(candidate).replace(tzinfo=ZoneInfo(tz_name))
+    return candidate if typed.astimezone(moment.tzinfo) == moment else normalized
 
 
 def input_value(moment: datetime | None, tz_name: str) -> str:

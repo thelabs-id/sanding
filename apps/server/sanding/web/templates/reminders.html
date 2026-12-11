@@ -18,6 +18,7 @@
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>What <input name="title" maxlength="200" required placeholder="Call the bank" value="{{ editing.title if editing else '' }}"></label>
       <label>When <input type="datetime-local" name="due_local" required value="{{ edit_value(editing, tz) if editing else '' }}"></label>
+      {% if editing %}<input type="hidden" name="shown_due" value="{{ edit_value(editing, tz) }}"><input type="hidden" name="shown_recurrence" value="{{ editing.recurrence }}">{% endif %}
       <label>Repeats
         <select name="recurrence">
           {% for value, text in RECURRENCE_TEXT.items() %}
