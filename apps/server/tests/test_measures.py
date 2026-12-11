@@ -104,17 +104,20 @@ def test_monthly_availability_ignores_the_selected_window(session):
 def add_reminder(session, owner, created_at, next_due_at=None, status="active"):
     reminder = Reminder(owner_id=owner.id, workspace_id=services.personal_workspace(session, owner).id,
                         title="Stretch", timezone="UTC", first_due_at=created_at, recurrence="daily",
-                        next_due_at=next_due_at, status=status, created_at=created_at)
+                        next_due_at=next_due_at, status=status, created_at=created_at,
+                        schedule_since=created_at)
     session.add(reminder)
     session.flush()
     return reminder
 
 
 def occur(session, reminder, scheduled, delay_seconds):
+    # catch_up as the scheduler sets it: the instant predates the schedule in force when recorded.
     session.add(ReminderOccurrence(id=uuid.uuid4(), reminder_id=reminder.id, owner_id=reminder.owner_id,
                                    workspace_id=reminder.workspace_id, scheduled_at=scheduled,
                                    recorded_at=scheduled + timedelta(seconds=delay_seconds),
-                                   expires_at=scheduled + timedelta(hours=1)))
+                                   expires_at=scheduled + timedelta(hours=1),
+                                   catch_up=scheduled < reminder.schedule_since))
 
 
 def test_dispatch_uses_scheduler_evidence_within_each_deadline(session):
@@ -492,3 +495,32 @@ def test_a_replayed_older_drill_never_hides_a_newer_one(session):
     assert measures.recovery_gate(measures.drills(session)[0]).state == "misses"
     with pytest.raises(ValueError, match="future"):
         measures.record_drill(session, 600, 3600, True, finished_at=now + 3600)
+
+
+def test_a_backdated_schedule_edit_owes_nothing_before_the_edit(session):
+    owner = make_owner(session)
+    now = datetime.now(UTC)
+    healthy(session, minutes(now.replace(second=0, microsecond=0) - timedelta(days=9), 9 * 24 * 60 + 2))
+    old = now - timedelta(days=8, hours=2)
+    genuine = stuck_daily(session, owner, old)                   # missed 8 daily instants under the old schedule
+    reminder = add_reminder(session, owner, created_at=now - timedelta(days=30), next_due_at=now + timedelta(days=3))
+    reminder.first_due_at, reminder.recurrence = now + timedelta(days=3), "weekly"
+    session.commit()
+
+    # The weekly reminder becomes daily, starting seven days ago; the stuck one is moved to tomorrow.
+    services.update_reminder(session, owner, reminder.id, title="Stretch", notes="", recurrence="daily",
+                             due_at=now - timedelta(days=7), speak_in_quiet_hours=False)
+    services.update_reminder(session, owner, genuine.id, title="Stretch", notes="", recurrence="daily",
+                             due_at=now + timedelta(days=1), speak_in_quiet_hours=False)
+    session.commit()
+    d = measures.dispatch(session, owner, datetime.now(UTC), days=7)
+    assert (d.excluded_backdated, d.unrecorded, d.counted) == (7, 7, 7)   # owed nothing before the edit
+
+    # The scheduler catches the backdated instants up (catch_up rows); a later edit cannot make them owed.
+    assert scheduling.record_due(session, datetime.now(UTC)) >= 7
+    session.commit()
+    services.update_reminder(session, owner, reminder.id, title="Stretch", notes="", recurrence="weekly",
+                             due_at=now + timedelta(days=2), speak_in_quiet_hours=False)
+    session.commit()
+    d = measures.dispatch(session, owner, datetime.now(UTC), days=7)
+    assert (d.excluded_backdated, d.unrecorded, d.counted, d.on_time) == (7, 7, 7, 0)

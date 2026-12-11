@@ -128,6 +128,7 @@ def _record_reminder(session: Session, reminder: Reminder, now: datetime) -> int
                 expires_at=expires,
                 state="due" if expires > now else "expired",
                 in_quiet_hours=in_quiet_hours(scheduled, owner.timezone, owner.quiet_start, owner.quiet_end),
+                catch_up=scheduled < reminder.schedule_since,
             )
             .on_conflict_do_nothing(index_elements=["id"])
             .returning(ReminderOccurrence.id)

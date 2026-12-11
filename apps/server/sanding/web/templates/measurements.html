@@ -80,7 +80,7 @@
 
     <section aria-labelledby="dispatch-h">
       <div class="section-title"><h2 id="dispatch-h">Reminder dispatch</h2><span class="count">{{ dispatch.counted }}</span></div>
-      <p class="meta">Time from a reminder's due moment to the server recording it, for reminders whose 60-second deadline has passed. A reminder still unrecorded after that counts as a miss. Not counted: {{ dispatch.excluded_downtime }} due while the scheduler was down, {{ dispatch.excluded_backdated }} created already overdue.</p>
+      <p class="meta">Time from a reminder's due moment to the server recording it, for reminders whose 60-second deadline has passed. A reminder still unrecorded after that counts as a miss. Not counted: {{ dispatch.excluded_downtime }} due while the scheduler was down, {{ dispatch.excluded_backdated }} due before their schedule began (a start date in the past).</p>
       <dl class="facts stats">
         <div><dt>On time</dt><dd>{{ dispatch.on_time }} of {{ dispatch.counted }}{% if dispatch.unrecorded %} · <span class="status bad">{{ dispatch.unrecorded }} not recorded</span>{% endif %}</dd></div>
         <div><dt>p95 / worst</dt><dd>{{ m.secs(dispatch.p95_seconds) }} / {{ m.secs(dispatch.worst_seconds) }}</dd></div>

@@ -124,6 +124,10 @@ class Reminder(Base):
     speak_in_quiet_hours: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Whether the robot tool may return this reminder's title and time to the vendor agent.
     robot_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    # When the current schedule took effect (creation, or the last edit that changed it). Due
+    # instants before it were never owed to the owner: NFR-02 does not count them.
+    schedule_since: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
+                                                     nullable=False)
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 
@@ -150,6 +154,9 @@ class ReminderOccurrence(Base):
     dispatch_state: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     playback_state: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Recorded for an instant before its schedule took effect (a past start date): not a
+    # dispatch obligation. Fixed when recorded, so a later edit cannot reclassify it.
+    catch_up: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 

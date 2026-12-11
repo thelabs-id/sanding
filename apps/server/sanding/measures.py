@@ -137,7 +137,7 @@ class Dispatch:
     incomplete: bool = False        # a reminder's outstanding instants could not all be enumerated
     p95_seconds: float | None = None
     worst_seconds: float | None = None
-    excluded_backdated: int = 0     # due before the reminder existed: caught up on creation
+    excluded_backdated: int = 0     # due before its schedule took effect: caught up, never owed
     excluded_downtime: int = 0      # the scheduler was down within the occurrence's 60-second deadline
     late: list[tuple[datetime, float, bool]] = field(default_factory=list)  # (due, seconds, recorded)
 
@@ -161,7 +161,7 @@ def preserve_overdue(session: Session, reminder: Reminder, now: datetime) -> int
     for _ in range(WALK_LIMIT):
         if due is None or due >= deadline:
             break
-        if due >= horizon and due >= reminder.created_at:
+        if due >= horizon and due >= reminder.schedule_since:
             instants.append(due)
         due = next_after(due, reminder.recurrence, reminder.timezone, anchor)
     if not instants:
@@ -189,13 +189,16 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
     no_text = null().cast(String)
     schedule = (Reminder.recurrence, Reminder.timezone, Reminder.anchor_time, Reminder.first_due_at)
     recorded = (select(literal("recorded").label("kind"), ReminderOccurrence.scheduled_at.label("due"),
-                       ReminderOccurrence.recorded_at.label("at"), Reminder.id, Reminder.created_at, *schedule)
+                       ReminderOccurrence.recorded_at.label("at"), Reminder.id,
+                       # "since": a catch-up instant predates it (recorded_at), any other does not.
+                       case((ReminderOccurrence.catch_up, ReminderOccurrence.recorded_at),
+                            else_=ReminderOccurrence.scheduled_at).label("since"), *schedule)
                 .join(Reminder, Reminder.id == ReminderOccurrence.reminder_id)
                 .where(ReminderOccurrence.owner_id == owner.id, ReminderOccurrence.scheduled_at >= start,
                        ReminderOccurrence.scheduled_at < cutoff))
     # next_due_at is the first instant the worker has not recorded yet, so for an active reminder
     # every instant from it up to the cutoff is outstanding, even when it lies before the window.
-    outstanding = (select(literal("outstanding"), Reminder.next_due_at, no_time, Reminder.id, Reminder.created_at,
+    outstanding = (select(literal("outstanding"), Reminder.next_due_at, no_time, Reminder.id, Reminder.schedule_since,
                           *schedule)
                    .where(Reminder.owner_id == owner.id, Reminder.status == "active",
                           Reminder.next_due_at.is_not(None), Reminder.next_due_at < cutoff))
@@ -208,15 +211,15 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
     # One statement, one snapshot: a tick committing between two reads cannot drop an occurrence.
     rows = session.execute(union_all(recorded, outstanding, missed)).all()
     items, seen, result = [], set(), Dispatch()
-    for kind, due, at, reminder_id, created, *_ in rows:
+    for kind, due, at, reminder_id, since, *_ in rows:
         if kind == "recorded":
-            items.append((due, at, created, at))
+            items.append((due, at, since, at))
             seen.add((reminder_id, due))
-    for kind, due, at, reminder_id, created, *_ in rows:
+    for kind, due, at, reminder_id, since, *_ in rows:
         if kind == "missed" and (reminder_id is None or (reminder_id, due) not in seen):
-            items.append((due, None, created, at))  # late until it was abandoned
+            items.append((due, None, since, at))  # late until it was abandoned
             seen.add((reminder_id, due))
-    for kind, due, _at, reminder_id, created, recurrence, tz_name, anchor_time, first_due in rows:
+    for kind, due, _at, reminder_id, since, recurrence, tz_name, anchor_time, first_due in rows:
         if kind != "outstanding":
             continue
         anchor = anchor_of(anchor_time, first_due, tz_name)
@@ -225,7 +228,7 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
                 break
             # An edit can move the cursor back onto an instant that is already recorded: count it once.
             if due >= start and (reminder_id, due) not in seen:
-                items.append((due, None, created, now))
+                items.append((due, None, since, now))
             due = next_after(due, recurrence, tz_name, anchor)
         else:
             result.incomplete = True
@@ -242,8 +245,8 @@ def dispatch(session: Session, owner: Owner, now: datetime, days: int) -> Dispat
         return False
 
     delays = []
-    for due, rec, created, ended in items:
-        if due < created:
+    for due, rec, since, ended in items:
+        if due < since:
             result.excluded_backdated += 1
             continue
         delay = (ended - due).total_seconds()
@@ -483,7 +486,7 @@ def report_text(session: Session, owner: Owner, days: int = 30, now: datetime | 
     lines += ["", "Reminder dispatch:",
               f"  {d.on_time}/{d.counted} on time, {d.unrecorded} still unrecorded, p95 {secs(d.p95_seconds)}, "
               f"worst {secs(d.worst_seconds)}",
-              f"  not counted: {d.excluded_downtime} with the scheduler down, {d.excluded_backdated} created overdue"]
+              f"  not counted: {d.excluded_downtime} with the scheduler down, {d.excluded_backdated} due before their schedule began"]
     u = summary["uptime"]
     lines += ["", "Availability (minute resolution):"]
     if u.since is None:
