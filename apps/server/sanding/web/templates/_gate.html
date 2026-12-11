@@ -2,9 +2,9 @@
 {% block body %}
 <div class="gate">
   <aside class="gate-side" aria-hidden="true">
-    <span class="wordmark"><span class="led"></span>Sanding</span>
+    <span class="wordmark">{% with size=44 %}{% include "_mark.html" %}{% endwith %}<span class="wm-name">Sanding</span></span>
     <p class="quote">Your companion keeps the day. <em>You</em> keep the keys.</p>
-    <p class="dateline">Private console · one owner</p>
+    <p class="dateline">Private console · one owner · by <span class="tl"><i>the</i>Labs</span><span class="qed"></span></p>
   </aside>
   <main class="gate-main" id="main">
     {% block gate %}{% endblock %}

@@ -15,7 +15,7 @@
 {% block body %}
   <header class="masthead">
     <div class="shell">
-      <a class="wordmark" href="/" aria-label="Sanding, today"><span class="led" aria-hidden="true"></span>Sanding</a>
+      <a class="wordmark" href="/" aria-label="Sanding, today">{% with size=40 %}{% include "_mark.html" %}{% endwith %}<span class="wm-name">Sanding</span><span class="wm-sub">Console</span></a>
       <nav class="nav" aria-label="Console">
         {% for href, text in NAV %}
         <a href="{{ href }}" {% if path == href or (href != '/' and path.startswith(href)) %}aria-current="page"{% endif %}>{{ text }}</a>
@@ -31,6 +31,9 @@
     {% if flash %}<p class="flash {{ flash.kind }}" role="status">{{ flash.message }}</p>{% endif %}
     {% block content %}{% endblock %}
   </main>
+  <footer class="colophon">
+    <div class="shell"><span>Sanding · private console · one owner</span><span>by <span class="tl"><i>the</i>Labs</span><span class="qed" aria-hidden="true"></span></span></div>
+  </footer>
 {% endblock %}
 </body>
 </html>
