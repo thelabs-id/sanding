@@ -270,3 +270,14 @@ def test_edit_form_when_the_dst_gap_crosses_midnight(session):
                              speak_in_quiet_hours=False, schedule_untouched=True)
     session.commit()
     assert reminder.next_due_at == due_at and reminder.anchor_time == wall and reminder.title == "Call home"
+
+
+def test_gap_crossing_midnight_does_not_skip_a_day():
+    from datetime import time as t
+    from zoneinfo import ZoneInfo
+    tz = "America/Nuuk"
+    due_at = services.parse_local("2026-03-28T23:30", tz)  # fires 00:30 on the 29th (gap)
+    following = scheduling.next_after(due_at, "daily", tz, t(23, 30))
+    assert following.astimezone(ZoneInfo(tz)).strftime("%m-%d %H:%M") == "03-29 23:30"
+    weekly = scheduling.next_after(due_at, "weekly", tz, t(23, 30))
+    assert weekly.astimezone(ZoneInfo(tz)).strftime("%m-%d %H:%M") == "04-04 23:30"

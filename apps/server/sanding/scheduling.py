@@ -44,7 +44,15 @@ def next_after(scheduled_at: datetime, recurrence: str, tz_name: str, anchor: ti
     local = scheduled_at.astimezone(tz)
     anchor = anchor or local.time().replace(tzinfo=None)
     step = {"daily": 1, "weekdays": 1, "weekly": 7}[recurrence]
-    candidate = local.date() + timedelta(days=step)
+    # The intended calendar date is the one whose anchor time produced this instant. A DST gap can
+    # push an occurrence past midnight (23:30 -> 00:30 next day); stepping from the normalized date
+    # would then skip a day.
+    intended = local.date()
+    for day in (local.date(), local.date() - timedelta(days=1)):
+        if datetime.combine(day, anchor, tzinfo=tz).astimezone(timezone.utc) == scheduled_at.astimezone(timezone.utc):
+            intended = day
+            break
+    candidate = intended + timedelta(days=step)
     if recurrence == "weekdays":
         while candidate.weekday() >= 5:
             candidate += timedelta(days=1)
