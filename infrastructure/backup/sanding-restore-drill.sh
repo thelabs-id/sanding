@@ -15,7 +15,7 @@ docker run -d --name "$name" -e POSTGRES_PASSWORD=drill -e POSTGRES_USER=sanding
 for _ in $(seq 1 30); do docker exec "$name" pg_isready -U sanding -q && break; sleep 1; done
 docker exec -i "$name" pg_restore -U sanding -d sanding --no-owner --exit-on-error < "$dump"
 docker exec "$name" psql -U sanding -d sanding -At -c \
-  "select 'owners', count(*) from owners union all select 'companion_profiles', count(*) from companion_profiles
-   union all select 'reminders', count(*) from reminders union all select 'occurrences', count(*) from reminder_occurrences
-   union all select 'audit_events', count(*) from audit_events union all select 'alembic', version_num from alembic_version"
+  "select 'owners', count(*)::text from owners union all select 'companion_profiles', count(*)::text from companion_profiles
+   union all select 'reminders', count(*)::text from reminders union all select 'occurrences', count(*)::text from reminder_occurrences
+   union all select 'audit_events', count(*)::text from audit_events union all select 'alembic', version_num from alembic_version"
 echo "restore drill passed: $dump"
