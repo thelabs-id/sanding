@@ -3,6 +3,7 @@
 Run: uvicorn sanding.web.app:app
 """
 
+import logging
 import mimetypes
 import secrets
 import threading
@@ -30,6 +31,21 @@ from ..timefmt import clock, dateline, day, edit_value, input_value, label, loca
 HERE = Path(__file__).parent
 mimetypes.add_type("font/woff2", ".woff2")
 templates = Jinja2Templates(directory=HERE / "templates")
+
+
+class QuietHealthProbes(logging.Filter):
+    """Keep successful /healthz and /readyz probes (container healthcheck, worker uptime probe) out of the
+    access log; failed probes and every other request are still logged."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5:
+            path, status = str(args[2]).split("?", 1)[0], args[4]
+            return not (path in ("/healthz", "/readyz") and status == 200)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(QuietHealthProbes())
 templates.env.globals.update(label=label, input_value=input_value, clock=clock, day=day, when=when, zone=zone,
                              phrase=phrase, edit_value=edit_value)
 NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/memory", "Memory"), ("/identity", "Companion"),

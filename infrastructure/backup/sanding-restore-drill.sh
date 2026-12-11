@@ -29,14 +29,14 @@ identity=${1:?usage: sanding-restore-drill.sh IDENTITY_FILE [BACKUP.dump.age]}
 drilling=1
 BACKUP_DIR=${BACKUP_DIR:-/var/backups/sanding}
 dump=${2:-$(ls -1t "$BACKUP_DIR"/sanding-*.dump.age | head -1)}
-# Compare against the recorded hash of this exact file, wherever it was downloaded to.
-expected=$(cut -d' ' -f1 "$dump.sha256")
-actual=$(sha256sum "$dump" | cut -d' ' -f1)
-[ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "checksum mismatch for $dump" >&2; exit 1; }
 # Backup age from the UTC stamp in the file name (sanding-YYYYmmddTHHMMSSZ.dump.age), else its mtime.
 stamp=$(basename "$dump" | sed -n 's/^sanding-\([0-9]\{8\}\)T\([0-9]\{2\}\)\([0-9]\{2\}\)\([0-9]\{2\}\).*Z\.dump\.age$/\1 \2:\3:\4/p')
 taken=$( { [ -n "$stamp" ] && date -u -d "$stamp" +%s; } 2>/dev/null || stat -c %Y "$dump")
 backup_age=$(awk -v a="$started" -v b="$taken" 'BEGIN { printf "%.1f", (a - b) / 3600 }')
+# Compare against the recorded hash of this exact file, wherever it was downloaded to.
+expected=$(cut -d' ' -f1 "$dump.sha256")
+actual=$(sha256sum "$dump" | cut -d' ' -f1)
+[ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "checksum mismatch for $dump" >&2; exit 1; }
 
 docker run -d --name "$name" -e POSTGRES_PASSWORD=drill -e POSTGRES_USER=sanding -e POSTGRES_DB=sanding \
   postgres:17-alpine > /dev/null

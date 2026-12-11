@@ -115,11 +115,6 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   with rclone. A restore drill decrypts the newest backup into a throwaway
   database. A `post-restore` step signs out every session and switches robot
   access off until the owner approves it again.
-- **Measurements for the R1 gate.** The **Measurements** page grades voice
-  speed, reminder timing, availability and recovery against their targets.
-  Voice trials are hand-timed and logged there; reminder timing, per-minute
-  uptime samples and restore drills are recorded automatically. See
-  [MEASUREMENTS.md](docs/MEASUREMENTS.md).
 - **Measurements for the release gate.** The **Measurements** page and
   `sanding.cli report` show voice speed, reminder timing, availability and
   restore drills against the provisional NFR-01–04 targets. Voice trials are
@@ -270,7 +265,6 @@ CI runs these checks on every pull request; see
 | [docs/BEHAVIOR.md](docs/BEHAVIOR.md) | Identity settings and the interaction state machine |
 | [docs/MEMORY.md](docs/MEMORY.md) | Memory taxonomy, retrieval and deletion |
 | [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) | How the R1 gate measurements are taken and what they cover |
-| [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) | How the R1 gate targets (NFR-01–04) are measured |
 | [docs/DEVICE-PROTOCOL.md](docs/DEVICE-PROTOCOL.md) | Device protocol for the direct route |
 | [docs/SECURITY.md](docs/SECURITY.md) | Trust boundaries and threat register |
 | [docs/adr/](docs/adr) | Architecture decision records |

@@ -192,3 +192,19 @@ def test_measurements_page_logs_and_removes_trials(client, session):
     session.expire_all()
     assert [t.id for t in session.scalars(select(VoiceTrial))] == [foreign.id]
     assert client.get("/measurements?days=7").status_code == 200
+
+
+def test_successful_health_probes_stay_out_of_the_access_log():
+    import logging
+
+    from sanding.web.app import QuietHealthProbes
+
+    def record(path, status):
+        return logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+                                 ("10.0.0.2:5000", "GET", path, "1.1", status), None)
+
+    quiet = QuietHealthProbes()
+    assert not quiet.filter(record("/readyz", 200)) and not quiet.filter(record("/healthz", 200))
+    assert quiet.filter(record("/readyz", 503))        # a failing probe is still logged
+    assert quiet.filter(record("/memory", 200))
+    assert quiet.filter(record("/readyz?x=1", 200)) is False
