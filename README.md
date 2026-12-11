@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/thelabs-id/sanding/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/thelabs-id/sanding/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-3B8258"></a>
   <img alt="Stage: R1 pilot in development" src="https://img.shields.io/badge/stage-R1%20pilot%20in%20development-B7791F">
   <img alt="First device: M5Stack StackChan K151" src="https://img.shields.io/badge/first%20device-StackChan%20K151-555">

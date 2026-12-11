@@ -1,0 +1,125 @@
+# Continuous integration (ROADMAP: lint, unit/integration tests, secret and dependency checks).
+# Third-party actions and images are pinned to a commit SHA or image digest.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - name: Ruff
+        working-directory: apps/server
+        run: |
+          pip install ruff==0.17.7
+          ruff check --output-format github .
+      - name: ShellCheck
+        run: >
+          docker run --rm -v "$PWD:/mnt" -w /mnt
+          koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f
+          -S warning infrastructure/backup/*.sh
+      - name: Compose file
+        run: |
+          sudo mkdir -p /etc/sanding /var/lib/sanding/ledger
+          sudo touch /etc/sanding/app.env /etc/sanding/postgres.env /etc/sanding/mcp.env
+          docker compose config --quiet
+
+  test:
+    name: Tests and migrations (PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: sanding
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: sanding_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U sanding -d sanding_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    defaults:
+      run:
+        working-directory: apps/server
+    env:
+      BASE_URL: postgresql+psycopg://sanding:ci-only@127.0.0.1:5432
+      SANDING_SECRET_KEY: ci-secret-key-not-used-anywhere
+      SANDING_DATA_KEY: tKJhW6aJm1Ue0yF3zTq8nJ0yJ0vZ1x2ZcGx1bV8o3Pk=
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "${{ env.PYTHON_VERSION }}"
+          cache: pip
+          cache-dependency-path: apps/server/requirements.lock
+      - name: Install (locked versions)
+        run: |
+          pip install --no-deps -r requirements.lock
+          pip install --no-deps .
+      - name: Migrations upgrade, drift check, downgrade, upgrade
+        run: |
+          python -c "import psycopg; c = psycopg.connect('postgresql://sanding:ci-only@127.0.0.1:5432/sanding_test', autocommit=True); c.execute('CREATE DATABASE sanding_migrations')"
+          export DATABASE_URL="$BASE_URL/sanding_migrations"
+          alembic upgrade head
+          alembic check
+          alembic downgrade base
+          alembic upgrade head
+      - name: Tests
+        env:
+          SANDING_TEST_DATABASE_URL: ${{ env.BASE_URL }}/sanding_test
+        run: python -m pytest -q -p no:cacheprovider
+
+  image:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Build
+        run: docker build -t sanding-server:ci apps/server
+      - name: Smoke test
+        run: docker run --rm sanding-server:ci python -m sanding.cli --help
+
+  security:
+    name: Secrets and dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: Gitleaks (full history)
+        # Known fake test values are listed by fingerprint in .gitleaksignore.
+        run: >
+          docker run --rm -v "$PWD:/repo"
+          -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo
+          zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git /repo --no-banner --redact --exit-code 1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - name: pip-audit (locked dependencies)
+        run: |
+          pip install pip-audit==2.10.1
+          pip-audit --strict --no-deps --disable-pip -r apps/server/requirements.lock

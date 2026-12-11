@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
@@ -32,7 +32,7 @@ def test_profile_rejects_out_of_range(session):
 def test_tool_denied_until_owner_enables_access(session):
     owner = make_owner(session)
     services.create_reminder(session, owner, title="Pay rent", notes="secret note", recurrence="none",
-                             due_at=datetime.now(timezone.utc) + timedelta(hours=2))
+                             due_at=datetime.now(UTC) + timedelta(hours=2))
     session.commit()
     result = mcp_tools.reminders_for("owner", [])
     assert result["available"] is False and "Pay rent" not in str(result)
@@ -43,7 +43,7 @@ def test_tool_denied_until_owner_enables_access(session):
 def test_tool_returns_due_and_upcoming_without_notes(session, monkeypatch):
     monkeypatch.setattr(mcp_tools, "in_quiet_hours", lambda *a: False)
     owner = make_owner(session, robot_access=True)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     services.create_reminder(session, owner, title="Take medicine", notes="private detail", recurrence="none",
                              due_at=now - timedelta(seconds=30), now=now - timedelta(minutes=5))
     services.create_reminder(session, owner, title="Dentist", notes="", recurrence="none",
@@ -79,7 +79,7 @@ def test_tool_needs_recorded_approval(session):
 def test_tool_quiet_hours_and_private_reminders(session, monkeypatch):
     monkeypatch.setattr(mcp_tools, "in_quiet_hours", lambda *a: True)
     owner = make_owner(session, robot_access=True)
-    soon = datetime.now(timezone.utc) + timedelta(hours=3)
+    soon = datetime.now(UTC) + timedelta(hours=3)
     for title, quiet_ok, visible in (("Medicine", True, True), ("Gym", False, True), ("Therapist", True, False)):
         services.create_reminder(session, owner, title=title, notes="", recurrence="none", due_at=soon,
                                  speak_in_quiet_hours=quiet_ok, robot_visible=visible)
@@ -98,7 +98,7 @@ def test_vendor_argument_names_are_never_stored():
 def test_private_and_held_reminders_do_not_crowd_out_eligible_ones(session, monkeypatch):
     monkeypatch.setattr(mcp_tools, "in_quiet_hours", lambda *a: True)
     owner = make_owner(session, robot_access=True)
-    base = datetime.now(timezone.utc) + timedelta(hours=1)
+    base = datetime.now(UTC) + timedelta(hours=1)
     for i in range(25):  # earlier, but private or not allowed at night
         services.create_reminder(session, owner, title=f"held {i}", notes="", recurrence="none",
                                  due_at=base + timedelta(minutes=i), robot_visible=i % 2 == 0)

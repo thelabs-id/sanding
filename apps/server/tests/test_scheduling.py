@@ -1,4 +1,4 @@
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 
 from sqlalchemy import func, select
 
@@ -7,7 +7,7 @@ from sanding.models import ReminderOccurrence
 
 from .conftest import make_owner
 
-UTC = timezone.utc
+UTC = UTC
 
 
 def test_occurrence_id_is_stable_across_offsets():
@@ -28,7 +28,8 @@ def test_recurrence_keeps_local_wall_time_and_skips_weekends():
 
 def test_quiet_hours_wrap_midnight():
     start, end = time(22, 0), time(7, 0)
-    at = lambda h: datetime(2026, 12, 11, h, 0, tzinfo=UTC)  # WIB = UTC+7
+    def at(h):
+        return datetime(2026, 12, 11, h, 0, tzinfo=UTC)  # WIB = UTC+7
     assert scheduling.in_quiet_hours(at(16), "Asia/Jakarta", start, end)       # 23:00 WIB
     assert scheduling.in_quiet_hours(at(23), "Asia/Jakarta", start, end)       # 06:00 WIB
     assert not scheduling.in_quiet_hours(at(2), "Asia/Jakarta", start, end)    # 09:00 WIB
@@ -109,7 +110,8 @@ def test_dst_gap_moves_one_day_only():
     first = datetime(2027, 3, 13, 7, 30, tzinfo=UTC)  # Sat 02:30 EST
     gap_day = scheduling.next_after(first, "daily", ny, t(2, 30))
     after = scheduling.next_after(gap_day, "daily", ny, t(2, 30))
-    local = lambda d: d.astimezone(ZoneInfo(ny)).strftime("%m-%d %H:%M")
+    def local(d):
+        return d.astimezone(ZoneInfo(ny)).strftime("%m-%d %H:%M")
     assert local(gap_day) == "03-14 03:30"  # 02:30 does not exist that day
     assert local(after) == "03-15 02:30"    # and the chosen time returns afterwards
 

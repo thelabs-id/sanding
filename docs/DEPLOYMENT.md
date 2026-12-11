@@ -94,5 +94,13 @@ docker run --rm --network <net> -e SANDING_TEST_DATABASE_URL=postgresql+psycopg:
   sanding-server:local python -m pytest -q
 ```
 
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and every pull request:
+- **Lint:** ruff (configured in `pyproject.toml`), ShellCheck on the backup scripts, and a Compose file check.
+- **Tests and migrations:** the full suite against PostgreSQL 17, plus Alembic upgrade, drift check, downgrade and upgrade.
+- **Container image:** builds the server image and smoke-tests it.
+- **Secrets and dependencies:** gitleaks over the full history, with known fake test values listed by fingerprint in `.gitleaksignore`, and pip-audit on `requirements.lock`.
+
+Dependabot proposes weekly updates for pip packages, the base image and the workflow's actions. Run lint locally with `pip install ruff && ruff check apps/server`.
+
 ## Rollback
 Redeploy the previous release export and run `docker compose up -d --build`. Migrations are reversible with `docker compose run --rm migrate alembic downgrade <revision>`. Take a backup before any schema change.
