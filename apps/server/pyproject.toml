@@ -23,7 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8.3", "httpx>=0.28"]
-dev = ["ruff>=0.17"]
+dev = ["ruff>=0.17", "mypy>=2.4", "types-qrcode"]
 
 [build-system]
 requires = ["setuptools>=75"]
@@ -37,6 +37,18 @@ sanding = ["web/templates/*.html", "web/static/*", "web/static/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.mypy]
+# Every function body is checked, annotated or not; Any must not leak out of typed functions.
+# Not --strict: annotating every helper would be churn without finding bugs.
+files = ["sanding"]
+python_version = "3.12"  # the declared minimum (requires-python)
+check_untyped_defs = true
+strict_equality = true
+warn_return_any = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_unused_configs = true
 
 [tool.ruff]
 line-length = 120

@@ -98,6 +98,7 @@ docker run --rm --network <net> -e SANDING_TEST_DATABASE_URL=postgresql+psycopg:
 ## Continuous integration
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and every pull request:
 - **Lint:** ruff (configured in `pyproject.toml`), ShellCheck on the backup scripts, and a Compose file check.
+- **Type check:** mypy against the locked dependencies, configured in `pyproject.toml`. Every function body is checked, annotated or not, and `Any` must not leak out of a typed function; it is not `--strict`, so unannotated helpers are allowed.
 - **Tests and migrations:** the full suite against PostgreSQL 17, plus Alembic upgrade, drift check, downgrade and upgrade. The suite includes `test_mcp_stdio.py`, which starts the real robot tools server and speaks raw JSON-RPC to it as the vendor does, and `test_lockfile.py`, which fails when `pyproject.toml` and `requirements.lock` disagree.
 - **Container image:** builds the server image and smoke-tests it.
 - **Secrets and dependencies:** gitleaks over the full history, with known fake test values listed by fingerprint in `.gitleaksignore`, and pip-audit on `requirements.lock`.

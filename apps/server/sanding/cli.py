@@ -22,6 +22,7 @@ import sys
 import qrcode
 from cryptography.fernet import Fernet
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from . import measures, security, services
 from .db import session_scope
@@ -50,7 +51,7 @@ def show_totp(secret: str, username: str) -> None:
     print("  Then sign in with your password and the 6-digit code the app shows.\n")
 
 
-def find(session, username: str, lock: bool = False) -> Owner:
+def find(session: Session, username: str, lock: bool = False) -> Owner:
     query = select(Owner).where(Owner.username == username)
     owner = session.scalar(query.with_for_update() if lock else query)
     if owner is None:
@@ -109,6 +110,8 @@ def main() -> None:
         if args.command == "create-owner":
             if session.scalar(select(Owner).where(Owner.username == args.username)):
                 sys.exit("That owner already exists.")
+            if new_hash is None:  # prompted above for this command
+                sys.exit("No password was read.")
             secret = security.new_totp_secret()
             services.create_owner(session, args.username, new_hash, security.encrypt_secret(secret), args.timezone)
             show_totp(secret, args.username)
@@ -122,6 +125,8 @@ def main() -> None:
             services.audit(session, actor="system", action="auth.mfa_reset", owner_id=owner.id)
             show_totp(secret, owner.username)
         elif args.command == "set-password":
+            if new_hash is None:  # prompted above for this command
+                sys.exit("No password was read.")
             owner.password_hash = new_hash
             security.revoke_sessions(owner)
             services.audit(session, actor="system", action="auth.password_set", owner_id=owner.id)
@@ -135,13 +140,13 @@ def main() -> None:
 UNUSABLE_PASSWORD = "!reset-required"  # not an Argon2 hash: verification always fails
 
 
-def schema_is_current(session) -> bool:
+def schema_is_current(session: Session) -> bool:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
     from sqlalchemy import text
 
     head = ScriptDirectory.from_config(Config(os.environ.get("SANDING_ALEMBIC_INI", "/app/alembic.ini"))).get_current_head()
-    return session.execute(text("select version_num from alembic_version")).scalar() == head
+    return bool(session.execute(text("select version_num from alembic_version")).scalar() == head)
 
 
 def post_restore(keep_credentials: bool = False) -> None:

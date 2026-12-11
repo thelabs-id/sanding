@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import UTC, datetime, time, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select, update
@@ -76,9 +77,9 @@ def profile_history(session: Session, owner: Owner, limit: int = 20) -> list[Com
 
 
 def save_profile(session: Session, owner: Owner, values: dict, note: str, actor: str = "owner") -> CompanionProfile:
-    clean = {}
+    clean: dict[str, Any] = {}
     for field in PROFILE_FIELDS:
-        value = values.get(field)
+        value: Any = values.get(field)
         if field in SCALE_FIELDS:
             value = int(value)
             if not 0 <= value <= 100:

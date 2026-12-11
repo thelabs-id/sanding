@@ -9,8 +9,8 @@ import secrets
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta
 from datetime import time as dtime
-from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
 from .. import measures, memory, security, services
@@ -54,7 +55,7 @@ RECURRENCE_TEXT = {"none": "Once", "daily": "Every day", "weekdays": "Weekdays",
 templates.env.globals.update(NAV=NAV, RECURRENCE_TEXT=RECURRENCE_TEXT)
 
 
-def _minutes(moment, tz_name) -> int:
+def _minutes(moment: datetime, tz_name: str) -> int:
     value = local(moment, tz_name)
     return value.hour * 60 + value.minute
 
@@ -148,7 +149,7 @@ def check_csrf(request: Request, token: str) -> None:
             raise HTTPException(403, "Cross-origin form submission rejected.")
 
 
-def current_owner(request: Request, session=Depends(db)) -> Owner:
+def current_owner(request: Request, session: Session = Depends(db)) -> Owner:
     owner_id, auth_at = request.session.get("owner_id"), request.session.get("auth_at", 0)
     if not owner_id or time.time() - auth_at > _cfg.session_hours * 3600:
         request.session.clear()
@@ -198,7 +199,7 @@ def ip_succeeded(ip: str, stamp: float) -> None:
             with_stamp.remove(stamp)
 
 
-def lock_owner_row(session, owner_id) -> Owner | None:
+def lock_owner_row(session: Session, owner_id: object) -> Owner | None:
     """Load the owner with a row lock, so failure counters and the TOTP step update atomically."""
     return session.scalar(select(Owner).where(Owner.id == owner_id).with_for_update()
                           .execution_options(populate_existing=True))
@@ -250,7 +251,7 @@ def login(request: Request, username: str = Form(""), password: str = Form(""), 
             ok = security.verify_password(owner.password_hash if owner else None, password[:1024])
     finally:
         _password_checks.release()
-    if not ok:
+    if not ok or owner is None:  # verify_password never accepts a missing owner
         if owner:
             security.record_failure(owner)
             services.audit(session, actor="owner", action="auth.password", outcome="denied", owner_id=owner.id)

@@ -121,7 +121,7 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   timed by hand on the device; the rest comes from Sanding's own records. See
   [MEASUREMENTS.md](docs/MEASUREMENTS.md).
 - **Continuous integration.** Every push to `main` and every pull request runs
-  lint (ruff, ShellCheck), the full test suite on PostgreSQL, migration up and
+  lint (ruff, ShellCheck), a type check (mypy), the full test suite on PostgreSQL, migration up and
   down checks, an image build, a secret scan of the whole history and a
   dependency audit. Dependabot proposes updates weekly.
 
@@ -226,7 +226,7 @@ cd apps/server
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[test]"
 SANDING_TEST_DATABASE_URL=postgresql+psycopg://sanding:sanding@localhost:5432/sanding_test pytest
-pip install -e ".[dev]" && ruff check .   # the same lint CI runs
+pip install -e ".[dev]" && ruff check . && mypy   # the same lint and type check CI runs
 ```
 
 CI runs these checks on every pull request; see

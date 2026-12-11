@@ -11,13 +11,15 @@ Each call is audited without reminder or memory text, transcripts, arguments or 
 import logging
 import sys
 from datetime import timedelta
+from typing import Any
 
 from sqlalchemy import exists, func, select
+from sqlalchemy.orm import Session
 
 from . import memory, services
 from .config import settings
 from .db import session_scope
-from .models import AuditEvent, Memory, Owner, Reminder
+from .models import AuditEvent, Memory, Owner, Reminder, Workspace
 from .scheduling import in_quiet_hours, utcnow
 from .timefmt import label
 
@@ -68,29 +70,29 @@ def audit_call(username: str, outcome: str, reason: str, fields: dict, tool: str
                        owner_id=owner.id if owner else None, reason=reason, **fields)
 
 
-def _memory_gate(session, username: str, tool: str, fields: dict):
+def _memory_gate(session: Session, username: str, tool: str, fields: dict) -> tuple[Owner, Workspace] | dict:
     """(owner, workspace) when robot memory access is approved; otherwise an audited refusal message."""
     owner = session.scalar(select(Owner).where(Owner.username == username)) if username else None
     if owner is None:
         services.audit(session, actor="robot_tool", action=f"tool.{tool}", outcome="denied",
                        reason="no_owner_configured", **fields)
-        return None, {"available": False, "message": "Sanding has no owner configured for the robot."}
+        return {"available": False, "message": "Sanding has no owner configured for the robot."}
     workspace = services.personal_workspace(session, owner)
     if not (owner.robot_memory_access and owner.robot_memory_approved_at):
         services.audit(session, actor="robot_tool", action=f"tool.{tool}", outcome="denied", owner_id=owner.id,
                        workspace_id=workspace.id, reason="access_disabled", **fields)
-        return None, {"available": False,
-                      "message": "Robot access to Sanding preferences is turned off. The owner can enable it in the Sanding console."}
-    return (owner, workspace), None
+        return {"available": False,
+                "message": "Robot access to Sanding preferences is turned off. The owner can enable it in the Sanding console."}
+    return owner, workspace
 
 
 def preferences_for(username: str, fields: dict, topic=None) -> dict:
     topic = topic if isinstance(topic, str) and len(topic) <= 100 else ""
     with session_scope() as session:
-        scope, refusal = _memory_gate(session, username, PREFERENCES, fields)
-        if refusal:
-            return refusal
-        owner, workspace = scope
+        gate = _memory_gate(session, username, PREFERENCES, fields)
+        if isinstance(gate, dict):  # an audited refusal
+            return gate
+        owner, workspace = gate
         # Private memories never leave Sanding; candidates are never retrieved.
         found = memory.recall(session, owner, topic, where=(Memory.robot_visible.is_(True), memory_consent(owner)))
         items = [{"preference": m.text, "since": label(m.confirmed_at or m.updated_at, owner.timezone)} for m in found]
@@ -106,11 +108,11 @@ def preferences_for(username: str, fields: dict, topic=None) -> dict:
 
 def remember_for(username: str, fields: dict, preference=None) -> dict:
     with session_scope() as session:
-        scope, refusal = _memory_gate(session, username, REMEMBER, fields)
-        if refusal:
-            return {**refusal, "saved": False}
-        owner, workspace = scope
-        common = dict(actor="robot_tool", action=f"tool.{REMEMBER}", owner_id=owner.id, workspace_id=workspace.id)
+        gate = _memory_gate(session, username, REMEMBER, fields)
+        if isinstance(gate, dict):  # an audited refusal
+            return {**gate, "saved": False}
+        owner, workspace = gate
+        common: dict[str, Any] = dict(actor="robot_tool", action=f"tool.{REMEMBER}", owner_id=owner.id, workspace_id=workspace.id)
         # Lock the owner row and re-read consent: a revocation either commits first (and is seen
         # here) or waits for this call to finish.
         services.lock_owner(session, owner)
