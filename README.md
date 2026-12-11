@@ -102,6 +102,13 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   reminders marked **Keep private from the robot**. During quiet hours it names
   only reminders allowed for quiet hours and counts the rest. Every call is
   audited, including refused ones.
+- **Memory of explicit preferences.** Add, correct, search and delete them on
+  the **Memory** page. A deletion is recorded in a ledger kept outside the
+  database, so restoring an older backup cannot bring it back.
+- **`sanding_preferences` and `sanding_remember` robot tools.** These have their
+  own switch and consent under **Settings → Robot memory**. The robot can look
+  up confirmed preferences and suggest new ones. A suggestion waits for the
+  owner's confirmation and is never used before that. Secrets are refused.
 - **Operations.** Docker Compose on one VPS. Nightly backups are encrypted with
   [age](https://age-encryption.org) to a key kept offline and copied offsite
   with rclone. A restore drill decrypts the newest backup into a throwaway
@@ -154,7 +161,7 @@ flowchart LR
 | `migrate` | Runs `alembic upgrade head`, then exits | none |
 | `api` | Owner console and health checks | `127.0.0.1:8000`, behind Caddy |
 | `worker` | Reminder scheduler | none |
-| `mcp` | Outbound connector that serves `sanding_reminders` | outbound WSS only |
+| `mcp` | Outbound connector that serves the reminder and memory tools | outbound WSS only |
 
 App containers run as a non-root user with a read-only root filesystem, no
 added capabilities and memory limits.

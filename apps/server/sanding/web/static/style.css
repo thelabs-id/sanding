@@ -384,3 +384,15 @@ details.archive .list-row { color: var(--fg-2); }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* Memory */
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.search { display: flex; gap: var(--s3); align-items: stretch; margin: 0 0 var(--s4); }
+.search a { align-self: center; }
+.search input { flex: 1; min-width: 0; }
+.pending { margin-bottom: var(--s8); }
+.callout.warn { color: var(--fg); margin-bottom: var(--s6); }
+.callout.warn::before { background: var(--refuse); }
+@media (max-width: 640px) {
+  .pending .list-row { grid-template-columns: 1fr; gap: var(--s3); }
+}

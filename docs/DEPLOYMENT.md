@@ -26,6 +26,13 @@ Secrets stay out of Git and out of the images. They live in root-owned files tha
 Generate keys with `docker compose run --rm api python -m sanding.cli generate-keys`. `SANDING_DATA_KEY` is not stored in database backups. Keep a separate offline copy. Without it, MFA secrets cannot be decrypted after a restore, and every owner must run `reset-mfa`.
 
 ## Install or update
+First install only, create the memory deletion ledger (kept outside the database; see [MEMORY.md](MEMORY.md)). The API container runs as uid 10001:
+```sh
+install -d -o 10001 -g 10001 -m 700 /var/lib/sanding/ledger
+install -o 10001 -g 10001 -m 600 /dev/null /var/lib/sanding/ledger/memory-ledger.jsonl
+```
+`/readyz` reports `"ledger": "unwritable"` if this is missing; edits and deletions of memories are then refused.
+
 ```sh
 # as root on the VPS, from a clean export of the repository at the release commit
 rsync -a --delete <export>/ /opt/sanding/app/
@@ -46,7 +53,9 @@ The command asks for a password of at least 12 characters, then prints a QR code
 Other commands: `reset-mfa` (new authenticator secret), `set-password` and `unlock`. `reset-mfa` and `set-password` sign out every session. Signing out of the console also signs out every other session. Five failed sign-in steps lock the account for 15 minutes; at most two password checks run at once, and each address is limited to 20 attempts per 15 minutes.
 
 ## Robot access
-The `mcp` connector publishes `sanding_reminders` to the factory XiaoZhi agent. The tool returns nothing personal until the owner turns on **Settings → Robot access** and confirms reviewing the vendor's terms, processing location and retention. That approval is recorded with a timestamp and cleared when access is turned off. The vendor then receives reminder titles and times, never notes. Reminders marked **Keep private from the robot** are never returned. During quiet hours, only reminders allowed in quiet hours are named; the others are only counted. Every call, including refused and unknown-tool calls, is audited without reminder text, argument values or vendor-supplied strings. Run only one connector per access point.
+The `mcp` connector publishes `sanding_reminders` to the factory XiaoZhi agent. The tool returns nothing personal until the owner turns on **Settings → Robot access** and confirms reviewing the vendor's terms, processing location and retention. That approval is recorded with a timestamp and cleared when access is turned off. The vendor then receives reminder titles and times, never notes. Reminders marked **Keep private from the robot** are never returned. During quiet hours, only reminders allowed in quiet hours are named; the others are only counted. Every call, including refused, failed and unknown-tool calls, is audited without reminder or memory text, argument values or vendor-supplied strings. Run only one connector per access point.
+
+The connector also publishes `sanding_preferences` (confirmed preferences, optionally narrowed by a topic) and `sanding_remember` (the robot suggests a preference the owner asked it to remember). They have their own switch and consent, **Settings → Robot memory**; reminder approval does not cover them. A suggestion waits on the **Memory** page and is never returned to the robot until the owner confirms it. Preferences marked private are never returned. Text that looks like a password, code or account number is refused from both the console and the robot.
 
 ## Backup and restore
 Backups are encrypted with [age](https://age-encryption.org) to a public key; the private key stays offline, so neither the VPS nor the offsite store can read them.
@@ -60,14 +69,15 @@ rclone config --config /etc/sanding/rclone.conf   # add the offsite remote (S3, 
 echo 'OFFSITE_REMOTE=<remote>:<bucket-or-folder>' > /etc/sanding/backup.env
 chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
 ```
-- `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk), keeps 30 days locally and offsite. It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
+- `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk), keeps 30 days locally and offsite. Each run also writes an encrypted copy of the memory deletion ledger (`sanding-<stamp>.ledger.age`). It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
 - `sanding-restore-drill.sh <private-key-file> [backup]` decrypts the newest backup into a throwaway container and prints row counts and the schema version. Run it after setup and after each schema change, then remove the key file from the VPS.
 - To restore for real:
   1. On a new host, first restore the environment files, including `SANDING_DATA_KEY` from its own offline copy (it is not in the backup, and post-restore needs it). Stop `api`, `worker` and `mcp`, and restore into `postgres` with `pg_restore --clean`.
   2. Bring the restored schema up to date: `docker compose run --rm migrate` (runs `alembic upgrade head`).
-  3. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
-  4. Unless you kept them, set new credentials: `docker compose run --rm -it migrate python -m sanding.cli set-password <username>` and `... reset-mfa <username>`.
-  5. Start the services and verify identity and reminders in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
+  3. Put the **newest** encrypted ledger copy (`sanding-<stamp>.ledger.age`, from the latest backup, not the one from the snapshot's night) in place, unless the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived: `age --decrypt -i <key> <copy> > /var/lib/sanding/ledger/memory-ledger.jsonl`, owned by 10001, mode 600.
+  4. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema or without the ledger (`--ledger-lost` overrides that only when every copy is gone). It purges memories deleted after the snapshot and sends memories edited after it back for review. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
+  5. Unless you kept them, set new credentials: `docker compose run --rm -it migrate python -m sanding.cli set-password <username>` and `... reset-mfa <username>`.
+  6. Start the services and verify identity, reminders and memory in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
 
 ## Tests
 The tests erase every table before each test. They refuse to run unless `SANDING_TEST_DATABASE_URL` points to a database whose name ends in `_test`; they never use `DATABASE_URL`:

@@ -68,6 +68,8 @@ def main() -> None:
     restore = sub.add_parser("post-restore", help="run after restoring a backup, before starting api and mcp")
     restore.add_argument("--keep-credentials", action="store_true",
                          help="keep restored passwords and authenticator secrets (only if none changed since the snapshot)")
+    restore.add_argument("--ledger-lost", action="store_true",
+                         help="run without a memory deletion ledger (only if every copy is lost)")
     args = parser.parse_args()
 
     if args.command == "generate-keys":
@@ -76,7 +78,7 @@ def main() -> None:
         return
 
     if args.command == "post-restore":
-        post_restore(keep_credentials=args.keep_credentials)
+        post_restore(keep_credentials=args.keep_credentials, ledger_lost=args.ledger_lost)
         return
 
     # Prompt before opening a transaction, so no row lock is held while waiting for the operator.
@@ -120,29 +122,43 @@ def schema_is_current(session) -> bool:
     return session.execute(text("select version_num from alembic_version")).scalar() == head
 
 
-def post_restore(keep_credentials: bool = False) -> None:
-    """After restoring a backup: nothing revoked or rotated after the snapshot may come back.
+def post_restore(keep_credentials: bool = False, ledger_lost: bool = False) -> None:
+    """After restoring a backup: nothing revoked, rotated or deleted after the snapshot may come back.
 
-    Signs out every session (including cookies issued before the snapshot), turns off robot
-    access with its approval, and - unless the operator confirms no credential changed since the
-    snapshot - disables the restored password and authenticator secret, so the owner sets new
-    ones with set-password and reset-mfa.
+    Reapplies the memory deletion ledger (MEM-02), signs out every session (including cookies
+    issued before the snapshot), turns off robot access with its approvals, and - unless the
+    operator confirms no credential changed since the snapshot - disables the restored password
+    and authenticator secret, so the owner sets new ones with set-password and reset-mfa.
     """
+    from . import memory
+
+    ledger = memory.ledger_path()
+    if not ledger.exists() and not ledger_lost:
+        sys.exit(f"No memory deletion ledger at {ledger}. Put the newest ledger copy there first (see "
+                 "docs/DEPLOYMENT.md). Only if every copy is lost, rerun with --ledger-lost: memories deleted "
+                 "after the snapshot will then come back and must be deleted again by hand.")
+    entries = memory.read_ledger(ledger) if ledger.exists() else []
     with session_scope() as session:
         if not schema_is_current(session):
             sys.exit("The restored database is not at the current schema. Run the migrate service "
                      "(alembic upgrade head) first, then run post-restore again.")
+        reapplied = memory.apply_ledger(session, entries)
+        services.audit(session, actor="system", action="ops.ledger_reapplied", ledger_entries=len(entries),
+                       ledger_lost=ledger_lost and not entries, **reapplied)
         owners = list(session.scalars(select(Owner).with_for_update()))
         for owner in owners:
             # A random epoch matches no cookie issued before or after the snapshot.
             owner.session_epoch = secrets.randbelow(2**29) + 2**30  # headroom below 2**31
             owner.robot_reminder_access, owner.robot_access_approved_at = False, None
+            owner.robot_memory_access, owner.robot_memory_approved_at = False, None
             if not keep_credentials:
                 owner.password_hash = UNUSABLE_PASSWORD
                 owner.totp_secret_enc = security.encrypt_secret(security.new_totp_secret())  # never shown
                 owner.totp_last_step = 0
             services.audit(session, actor="system", action="ops.post_restore", owner_id=owner.id,
                            credentials_reset=not keep_credentials)
+    print(f"Memory ledger: {len(entries)} entries; purged {reapplied['purged']} deleted memories, "
+          f"{reapplied['flagged_for_review']} edited after the snapshot sent back for review.")
     print(f"Signed out every session and turned off robot access for {len(owners)} owner(s).")
     if keep_credentials:
         print("Passwords and authenticator secrets were kept as restored.")

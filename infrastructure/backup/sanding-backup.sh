@@ -6,6 +6,8 @@
 #    the matching private key is kept offline, not on this VPS.
 # 3. Keep $RETENTION_DAYS days locally and, when $OFFSITE_REMOTE is set (an rclone remote
 #    path such as "b2:sanding-backups"), copy the encrypted file offsite with the same retention.
+# 4. Encrypt a copy of the memory deletion ledger next to it. On restore use the NEWEST ledger
+#    copy, not the one from the snapshot's night: post-restore reapplies it (docs/MEMORY.md).
 # Exits 3 after a good local backup when no offsite remote is configured, so the unit
 # shows as failed until the offsite copy exists.
 set -euo pipefail
@@ -14,6 +16,7 @@ APP_DIR=${APP_DIR:-/opt/sanding/app}
 BACKUP_DIR=${BACKUP_DIR:-/var/backups/sanding}
 RETENTION_DAYS=${RETENTION_DAYS:-30}
 RECIPIENTS=${RECIPIENTS:-/etc/sanding/backup-recipients.txt}
+LEDGER=${LEDGER:-/var/lib/sanding/ledger/memory-ledger.jsonl}
 OFFSITE_REMOTE=${OFFSITE_REMOTE:-}
 [ -f /etc/sanding/backup.env ] && . /etc/sanding/backup.env
 
@@ -37,7 +40,15 @@ for _ in $(seq 1 120); do [ -s "$check_status" ] && break; sleep 1; done  # wait
 mv "$target.partial" "$target"
 # Checksum by file name only, so the pair can be verified wherever it is downloaded.
 (cd "$BACKUP_DIR" && sha256sum "$(basename "$target")" > "$(basename "$target").sha256")
-find "$BACKUP_DIR" -maxdepth 1 -name 'sanding-*.dump*' -mtime +"$RETENTION_DAYS" -delete
+ledger_copy="$BACKUP_DIR/sanding-$stamp.ledger.age"
+if [ -f "$LEDGER" ]; then
+  age --encrypt --recipients-file "$RECIPIENTS" < "$LEDGER" > "$ledger_copy"
+  (cd "$BACKUP_DIR" && sha256sum "$(basename "$ledger_copy")" > "$(basename "$ledger_copy").sha256")
+else
+  echo "WARNING: no memory deletion ledger at $LEDGER" >&2
+  ledger_copy=""
+fi
+find "$BACKUP_DIR" -maxdepth 1 -name 'sanding-*' -mtime +"$RETENTION_DAYS" -delete
 echo "encrypted backup written: $target ($(du -h "$target" | cut -f1))"
 
 if [ -z "$OFFSITE_REMOTE" ]; then
@@ -46,5 +57,9 @@ if [ -z "$OFFSITE_REMOTE" ]; then
 fi
 rclone copy --config /etc/sanding/rclone.conf "$target" "$OFFSITE_REMOTE/"
 rclone copy --config /etc/sanding/rclone.conf "$target.sha256" "$OFFSITE_REMOTE/"
+if [ -n "$ledger_copy" ]; then
+  rclone copy --config /etc/sanding/rclone.conf "$ledger_copy" "$OFFSITE_REMOTE/"
+  rclone copy --config /etc/sanding/rclone.conf "$ledger_copy.sha256" "$OFFSITE_REMOTE/"
+fi
 rclone delete --config /etc/sanding/rclone.conf --min-age "${RETENTION_DAYS}d" --include 'sanding-*' "$OFFSITE_REMOTE/"
 echo "offsite copy written to $OFFSITE_REMOTE"

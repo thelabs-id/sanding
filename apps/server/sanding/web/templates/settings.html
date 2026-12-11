@@ -42,6 +42,25 @@
     </div>
   </section>
 
+  <section class="setting" id="robot-memory">
+    <div><h2>Robot memory</h2><p class="explain">Lets the robot look up your confirmed preferences and suggest new ones when you ask it to remember something.</p></div>
+    <div class="form-stack">
+      <label class="check switch-row">
+        <span>Let the robot use my preferences<span class="hint">Confirmed preferences only, never ones marked private. What it suggests waits for you on the Memory page.</span></span>
+        <input type="checkbox" class="switch" name="robot_memory_access" {% if owner.robot_memory_access %}checked{% endif %}>
+      </label>
+      {% if owner.robot_memory_approved_at %}
+      <p class="callout approved">You approved sharing preferences {{ phrase(owner.robot_memory_approved_at, owner.timezone) }}. Turning access off withdraws the approval.</p>
+      {% else %}
+      <div class="callout">
+        <p>Preferences you share are processed by the robot vendor's cloud service under its own terms, separately from reminders. Check its terms, processing location and retention first.</p>
+        <label class="check"><input type="checkbox" name="robot_memory_terms_reviewed">
+          <span>I've reviewed the vendor's terms and approve sharing my preferences.</span></label>
+      </div>
+      {% endif %}
+    </div>
+  </section>
+
   <section class="setting">
     <div><h2>Account</h2><p class="explain">Signed in as {{ owner.username }}.</p></div>
     <p class="meta">Change the password or authenticator from the server with <span class="mono">sanding.cli set-password</span> or <span class="mono">reset-mfa</span>; both sign out every session. Sign out also ends every session.</p>

@@ -6,6 +6,15 @@ PostgreSQL is canonical. R1 uses explicit preferences and scoped exact or lexica
 
 The [factory voice experiment](FACTORY-VOICE-MCP.md) uses a disposable synthetic fixture and redacted tool audit data. Factory conversation history and persona remain under the factory service's controls. Test any later history import, ownership, and deletion rights separately before using vendor-managed conversation data as Sanding memory.
 
+## R1 implementation
+Explicit preferences only (`apps/server/sanding/memory.py`, table `memories`).
+- **Writes.** The owner adds a preference in the console, and it is active at once. The robot's `sanding_remember` tool stores a *candidate* that is never retrieved until the owner confirms it on the Memory page. At most 20 robot candidates wait at once. Duplicates (case-insensitive) are merged. Text that looks like a password, code, token or long account number is refused from every source. Robot text that reads like an instruction to the assistant is refused.
+- **Retrieval.** Scoped to owner and personal workspace, active records only, filtered before ranking. Words of three or more letters match lexically (escaped `ILIKE`), ranked by matching words, then recency. Top 8. The robot never sees preferences marked private.
+- **Correction.** Edits replace the text in place and increment the version. No copy of the old wording is kept. Editing a candidate confirms it.
+- **Deletion and restore (MEM-02).** Deleting removes the row. Before the change commits, the memory's opaque id is appended and fsynced to the deletion ledger, `/var/lib/sanding/ledger/memory-ledger.jsonl`, which sits outside the database. Edits append the id and new version. If the ledger cannot be written, the deletion or edit is refused. The nightly backup encrypts a separate copy of the ledger. On restore, the newest copy is used and `sanding.cli post-restore` reapplies it before traffic is served: deleted memories are purged again, and memories restored at an older version than their latest edit return to the review list. That covers reverted wording and reverted privacy flags. The ledger holds ids, versions and times only. Backups expire after 30 days (see DEPLOYMENT.md), so deleted text survives at most that long, and only in encrypted backups.
+- **Conversation history (MEM-01).** On the factory voice route, conversations and transcripts are held by the vendor and are outside Sanding's control ([ADR 0001](adr/0001-pilot-voice-route.md)). Sanding stores the redacted audit of each tool call, never its text. Owning the history requires the direct voice route or a vendor export, so this part of MEM-01 needs the owner's approval as a pilot limitation.
+- **Not yet.** Retention defaults below await owner approval: nothing expires automatically yet. Episodic and semantic types, extraction, embeddings and export are R2+.
+
 ## Taxonomy
 | Type | Meaning | Release |
 |---|---|---|
