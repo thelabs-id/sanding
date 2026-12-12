@@ -6,11 +6,11 @@
   or delete them, cannot delete owners or workspaces (which would blank the audit trail's
   attribution), and cannot alter the schema or the migration version.
 - sanding_tools (the vendor-facing robot connector and its tool process) is limited by the database
-  itself, not only by the application's queries:
+  itself, not only by the application's queries (the worker files its queued suggestions):
   - row-level security shows it only robot-visible reminders, and only confirmed, robot-visible
     memories, of owners whose matching robot consent is on;
   - it never reads the owner's password hash or authenticator secret, or any audit detail;
-  - its only memory write is sanding_robot_suggest(), which files a suggestion for the owner's review,
+  - its only memory write is sanding_robot_suggest(), which queues a suggestion for the owner's review
     and itself checks consent and the daily allowance;
   - it writes only its own heartbeat, and audit events as the robot tool.
 
@@ -60,13 +60,14 @@ _RLS_TABLES = ("reminders", "reminder_occurrences", "memories", "heartbeats", "a
 _SUGGEST = f"""
 CREATE OR REPLACE FUNCTION public.sanding_robot_suggest(p_owner uuid, p_text text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
--- The robot's only way to write a memory: always a candidate for the owner's review. Returns
--- denied | invalid | limit | known (already active and robot-visible, so the robot may know) | saved
--- (a new candidate, or a match the robot may not see: the same answer, so a guess reveals nothing).
--- Every accepted call is audited and counts toward the allowance, whatever it matched.
+-- The robot's only way to write a memory. Returns denied | invalid | limit | known (already active
+-- and robot-visible, which the robot may read anyway) | saved. "saved" only queues the text: the
+-- worker files it as a candidate for the owner's review in its own transaction, where it checks for
+-- memories the robot may not see. So this transaction does the same work, and leaves the same
+-- statistics, whether or not a guess matched a private memory. Every accepted call is audited
+-- and counts toward the allowance.
 DECLARE
-  allowed boolean; ws uuid; used integer;
-  found_id uuid; found_status text; found_visible boolean; result text; reason text := 'already_known';
+  allowed boolean; ws uuid; used integer; stamp timestamptz; result text;
 BEGIN
   -- A no-op update, not just a row lock: it serializes with revocation and console saves, and a
   -- concurrent call in a REPEATABLE READ snapshot fails instead of counting from a stale snapshot.
@@ -78,32 +79,23 @@ BEGIN
   IF p_text IS NULL OR char_length(p_text) NOT BETWEEN 1 AND {SUGGEST_MAX_TEXT} OR p_text ~ '[[:cntrl:]]' THEN
     RETURN 'invalid';
   END IF;
+  -- The clock now, after the lock: a transaction opened long ago cannot backdate its calls out of
+  -- the allowance window.
+  stamp := clock_timestamp();
   SELECT count(*) INTO used FROM public.audit_events a WHERE a.owner_id = p_owner
-    AND a.action = '{SUGGEST_ACTION}' AND a.outcome = 'ok' AND a.at > now() - interval '1 day';
+    AND a.action = '{SUGGEST_ACTION}' AND a.outcome = 'ok' AND a.at > stamp - interval '1 day';
   IF used >= {SUGGEST_PER_DAY} THEN RETURN 'limit'; END IF;
-  SELECT m.id, m.status, m.robot_visible INTO found_id, found_status, found_visible FROM public.memories m
-    WHERE m.owner_id = p_owner AND m.workspace_id = ws AND lower(m.text) = lower(p_text) FOR UPDATE;
-  IF found_id IS NULL THEN
-    BEGIN
-      found_id := gen_random_uuid();
-      INSERT INTO public.memories (id, owner_id, workspace_id, kind, text, source_type, status, review_reason,
-                                   robot_visible, version, revision)
-        VALUES (found_id, p_owner, ws, 'preference', p_text, 'robot', 'candidate', 'robot', true, 1,
-                gen_random_uuid());
-      result := 'saved';
-      reason := 'created';
-    EXCEPTION WHEN unique_violation THEN  -- a console edit to the same text committed meanwhile
-      found_id := NULL;
-      result := 'saved';
-    END;
-  ELSIF found_status = 'active' AND found_visible THEN
+  IF EXISTS (SELECT 1 FROM public.memories m WHERE m.owner_id = p_owner AND m.workspace_id = ws
+               AND lower(m.text) = lower(p_text) AND m.status = 'active' AND m.robot_visible) THEN
     result := 'known';
   ELSE
+    INSERT INTO public.memory_suggestions (id, owner_id, workspace_id, text, created_at)
+      VALUES (gen_random_uuid(), p_owner, ws, p_text, stamp);
     result := 'saved';
   END IF;
-  INSERT INTO public.audit_events (id, actor, action, outcome, owner_id, workspace_id, target_type, target_id, detail)
-    VALUES (gen_random_uuid(), 'robot_tool', '{SUGGEST_ACTION}', 'ok', p_owner, ws, 'memory',
-            coalesce(found_id::text, ''), jsonb_build_object('reason', reason));
+  INSERT INTO public.audit_events (id, at, actor, action, outcome, owner_id, workspace_id, target_type, target_id, detail)
+    VALUES (gen_random_uuid(), stamp, 'robot_tool', '{SUGGEST_ACTION}', 'ok', p_owner, ws, '', '',
+            jsonb_build_object('reason', CASE result WHEN 'known' THEN 'already_known' ELSE 'queued' END));
   RETURN result;
 END
 $fn$"""
@@ -119,13 +111,17 @@ GRANTS_V1 = (
             ELSIF EXISTS (SELECT FROM pg_roles WHERE rolname = r AND (rolsuper OR rolcreaterole OR rolcreatedb
                                                                       OR rolbypassrls OR rolreplication))
                OR EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
-                          JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = r OR g.rolname = r) THEN
-              RAISE EXCEPTION 'role % already exists with extra rights or memberships', r;
+                          JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = r OR g.rolname = r)
+               OR EXISTS (SELECT FROM pg_class WHERE relowner = (SELECT oid FROM pg_roles WHERE rolname = r))
+               OR EXISTS (SELECT FROM pg_proc WHERE proowner = (SELECT oid FROM pg_roles WHERE rolname = r))
+               OR EXISTS (SELECT FROM pg_namespace WHERE nspowner = (SELECT oid FROM pg_roles WHERE rolname = r)) THEN
+              RAISE EXCEPTION 'role % already exists with extra rights, memberships or objects', r;
             END IF;
           END LOOP;
           EXECUTE format('GRANT CONNECT ON DATABASE %I TO {APP}, {TOOLS}', current_database());
         END $$""",
-    # Start from nothing, so the grants below are exactly what each role has, even for a reused role.
+    # Start from nothing, so the direct grants below are exactly what each role has in this schema,
+    # even for a reused role (one that owns objects is refused above).
     f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {APP}, {TOOLS}",
     f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {APP}, {TOOLS}",
     f"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM {APP}, {TOOLS}",
@@ -136,6 +132,7 @@ GRANTS_V1 = (
     f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {APP}",
     f"REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM {APP}",
     f"REVOKE DELETE, TRUNCATE ON owners, workspaces FROM {APP}",
+    # The robot has no rights on its suggestion queue: only sanding_robot_suggest() writes it.
     f"""DO $$ BEGIN
           IF to_regclass('alembic_version') IS NOT NULL THEN
             REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON alembic_version FROM {APP};

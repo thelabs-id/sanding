@@ -29,7 +29,7 @@ from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .models import Memory, Owner
+from .models import Memory, MemorySuggestion, Owner
 from .scheduling import utcnow
 from .services import NotFound, audit, lock_owner, personal_workspace
 
@@ -268,6 +268,36 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
           owner_id=owner.id, workspace_id=workspace.id, target_type="memory", target_id=memory.id,
           status=memory.status)
     return memory, True
+
+
+def file_suggestions(session: Session, limit: int = 50) -> int:
+    """Turn the robot's queued suggestions into candidates for the owner's review (run by the worker).
+
+    This runs in its own transaction, never the robot's, so the robot cannot tell from its own
+    transaction whether a suggestion matched a memory it may not see (dbroles.py). Consent is
+    checked again under the owner lock, and the app's text checks apply even to a suggestion that
+    reached the database directly. Returns the number of new candidates."""
+    queued = session.scalars(select(MemorySuggestion).order_by(MemorySuggestion.created_at).limit(limit)
+                             .with_for_update(skip_locked=True)).all()
+    filed = 0
+    for suggestion in queued:
+        session.delete(suggestion)
+        owner = session.get(Owner, suggestion.owner_id)
+        if owner is None:
+            continue
+        lock_owner(session, owner)
+        session.refresh(owner)
+        if not (owner.robot_memory_access and owner.robot_memory_approved_at):
+            continue  # consent was withdrawn after the robot suggested it
+        try:
+            with session.begin_nested():
+                _, created = create_memory(session, owner, suggestion.text, source="robot")
+        except ValueError:  # a secret-like or instruction-like text, or a duplicate saved meanwhile
+            audit(session, actor="worker", action="memory.suggestion", outcome="rejected", owner_id=owner.id,
+                  workspace_id=suggestion.workspace_id, reason="invalid")
+            continue
+        filed += created
+    return filed
 
 
 def _record_edit(session: Session, memory: Memory) -> None:

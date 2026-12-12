@@ -54,7 +54,7 @@ Each service connects with only the rights it needs (`apps/server/sanding/dbrole
 |---|---|---|
 | `sanding` (owner) | `migrate`: migrations, `post-restore`, `set-password`, `reset-mfa`; backups | everything |
 | `sanding_app` | `api`, `worker`, CLI commands run through `api` | read and write data; add audit events but never change or delete them; no schema changes |
-| `sanding_tools` | `mcp` and the robot's tool process | limited by the database, not only the code: row-level security shows it only robot-visible reminders and confirmed, robot-visible memories, and only while the owner's matching robot consent is on. It never reads the password hash, authenticator secret, reminder notes or audit details. Its one memory write, `sanding_robot_suggest()`, files a suggestion for review and enforces consent and the daily allowance. It writes only its own heartbeat and audit events |
+| `sanding_tools` | `mcp` and the robot's tool process | limited by the database, not only the code: row-level security shows it only robot-visible reminders and confirmed, robot-visible memories, and only while the owner's matching robot consent is on. It never reads the password hash, authenticator secret, reminder notes or audit details. Its one memory write, `sanding_robot_suggest()`, queues a suggestion, which the worker files for review within one tick, and enforces consent and the daily allowance. It writes only its own heartbeat and audit events |
 
 Migration 0006 creates the two roles without a login. Once, after deploying it, give them passwords and move each service to its role:
 ```sh
@@ -64,7 +64,7 @@ docker compose up -d
 python3 infrastructure/deployment/sanding-db-roles.py --check   # reads the files only
 curl -s http://127.0.0.1:8000/readyz && docker compose ps
 ```
-Running the script again rotates both passwords. Both change in one transaction, PostgreSQL receives only SCRAM verifiers, and the files are replaced only after PostgreSQL accepted the change. If it refuses, nothing changes. A later change to the grants goes in a new migration with a new version of the grants; released versions are never edited.
+Running the script again rotates both passwords. Both change in one transaction, PostgreSQL receives only SCRAM verifiers, and the files are replaced only after PostgreSQL accepted the change. If it refuses, nothing changes. If a run is interrupted or reports an error after PostgreSQL may have committed, run the script again **before** `docker compose up -d`: each run sets a fresh pair in both places. Then check that `/readyz` is ok (the console) and that `docker compose logs mcp` shows the connector connected (the robot role). A later change to the grants goes in a new migration with a new version of the grants; released versions are never edited.
 
 ## Owner account
 ```sh

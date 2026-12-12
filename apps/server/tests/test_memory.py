@@ -16,7 +16,15 @@ from .test_web import client, csrf_of, login  # noqa: F401 (client is a fixture)
 
 
 def remember(text):
-    return mcp_tools.remember_for("owner", mcp_tools.clean_fields({"preference": text}, mcp_tools.DECLARED["sanding_remember"]), text)
+    reply = mcp_tools.remember_for("owner", mcp_tools.clean_fields({"preference": text}, mcp_tools.DECLARED["sanding_remember"]), text)
+    file_queued()
+    return reply
+
+
+def file_queued():
+    """What the worker does on its next tick: file the robot's queued suggestions."""
+    with session_scope() as s:
+        memory.file_suggestions(s)
 
 
 def prefs(topic=""):

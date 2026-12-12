@@ -129,6 +129,7 @@ def test_the_suggestion_function_files_candidates_and_bounds_guesses(session):
     assert suggest(owner.id, "i take my coffee without sugar") == "known"  # the robot can already read this one
     assert suggest(owner.id, "x" * 281) == "invalid"
     assert suggest(owner.id, "bell\x07") == "invalid"
+    file_queued()
     session.expire_all()
     created = session.scalars(select(Memory).where(Memory.text == "I like walking")).one()
     assert (created.status, created.source_type, created.review_reason) == ("candidate", "robot", "robot")
@@ -141,6 +142,45 @@ def test_the_suggestion_function_files_candidates_and_bounds_guesses(session):
     owner.robot_memory_access = False
     session.commit()
     assert suggest(uuid.uuid4(), "I like tea") == "denied"
+
+
+def file_queued():
+    with sanding.db.session_scope() as s:
+        return memory.file_suggestions(s)
+
+
+def test_a_guess_leaves_the_same_trace_whether_or_not_it_matched_a_private_memory(session):
+    owner = with_data(session)
+    memory.create_memory(session, owner, "My doctor is on Thursdays", robot_visible=False)
+    session.commit()
+
+    def trace(guess):
+        with role_engine(dbroles.TOOLS).connect() as conn:
+            with conn.begin() as tx:
+                answer = conn.execute(text("SELECT public.sanding_robot_suggest(:o, :t)"),
+                                      {"o": owner.id, "t": guess}).scalar()
+                stats = conn.execute(text("SELECT relname, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables "
+                                          "WHERE n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY relname")).all()
+                tx.rollback()  # an attacker's trick: undo the call so it is never charged
+        return answer, stats
+
+    assert trace("My doctor is on Thursdays") == trace("Something never said")
+
+
+def test_filing_rechecks_consent_and_the_text_rules(session):
+    owner = with_data(session)
+    session.commit()
+    assert suggest(owner.id, "My password is hunter2") == "saved"  # a direct call skips the tool's text checks
+    assert suggest(owner.id, "I like long walks") == "saved"
+    assert file_queued() == 1
+    assert sorted(m.text for m in session.scalars(select(Memory).where(Memory.status == "candidate"))) == ["I like long walks"]
+
+    assert suggest(owner.id, "I like tea") == "saved"
+    owner.robot_memory_access = False  # withdrawn before the worker's next tick
+    session.commit()
+    assert file_queued() == 0
+    with admin_engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM memory_suggestions")).scalar() == 0
 
 
 def test_the_suggestion_function_refuses_without_consent(session):

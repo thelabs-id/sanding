@@ -213,6 +213,20 @@ class AuditEvent(Base):
     detail: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
 
+class MemorySuggestion(Base):
+    """A robot suggestion waiting to be filed (dbroles.py, sanding_robot_suggest). The worker turns it
+    into a candidate in its own transaction, so the robot's transaction looks the same whether the
+    text was new or matched a memory the robot may not see."""
+
+    __tablename__ = "memory_suggestions"
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    text: Mapped[str] = mapped_column(String(280), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class Heartbeat(Base):
     """Liveness of background processes (worker, MCP connector)."""
 

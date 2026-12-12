@@ -42,11 +42,18 @@ sanding.db.session_factory.cache_clear()
 session_factory = sanding.db.session_factory
 
 
-@pytest.fixture(autouse=True)
-def clean_db():
+@pytest.fixture(scope="session")
+def schema():
+    """Tables, roles, policies and the suggestion function, once per run: re-creating policies takes
+    strong table locks, so doing it before every test would contend with the previous test's leftovers."""
     Base.metadata.create_all(admin_engine)
     with admin_engine.begin() as conn:
         dbroles.apply(conn)
+
+
+@pytest.fixture(autouse=True)
+def clean_db(schema):
+    with admin_engine.begin() as conn:
         conn.execute(text("TRUNCATE " + ", ".join(t.name for t in reversed(Base.metadata.sorted_tables)) + " CASCADE"))
     yield
 

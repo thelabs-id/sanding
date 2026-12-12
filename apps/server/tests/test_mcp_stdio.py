@@ -14,7 +14,8 @@ import sys
 
 from sqlalchemy import select
 
-from sanding import dbroles
+from sanding import dbroles, memory
+from sanding.db import session_scope
 from sanding.models import AuditEvent, Memory
 
 from .conftest import make_owner
@@ -89,12 +90,14 @@ def test_tools_server_answers_over_stdio(session):
     finally:
         server.close()
 
+    with session_scope() as s:  # the worker's next tick files the queued suggestion
+        memory.file_suggestions(s)
     session.expire_all()
     assert [m.status for m in session.scalars(select(Memory))] == ["candidate"]
     audited = [(e.action, e.outcome, e.detail.get("reason"))
                for e in session.scalars(select(AuditEvent).where(AuditEvent.action.like("tool.%"))
                                         .order_by(AuditEvent.at, AuditEvent.id))]
-    assert audited == [("tool.sanding_remember", "ok", "created"),
+    assert audited == [("tool.sanding_remember", "ok", "queued"),
                        ("tool.sanding_remember", "rejected", "failed"),
                        ("tool.sanding_preferences", "ok", None),
                        ("tool.sanding_reminders", "denied", "access_disabled"),
