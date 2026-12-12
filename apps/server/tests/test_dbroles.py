@@ -196,6 +196,21 @@ def test_filing_rechecks_consent_and_the_text_rules(session):
     assert rejected == ["invalid", "consent_changed"]
 
 
+def test_deleting_or_rewording_a_memory_drops_queued_copies(session):
+    owner = with_data(session)
+    kept = memory.create_memory(session, owner, "I like rainy days")[0]
+    session.commit()
+    coffee = session.scalars(select(Memory).where(Memory.text == "I take my coffee without sugar")).one()
+    assert suggest(owner.id, "i take my coffee without sugar") == "saved"   # queued, then the owner deletes it
+    assert suggest(owner.id, "I like rainy days") == "saved"                  # queued, then the owner rewords it
+    memory.delete_memory(session, owner, coffee.id)
+    memory.update_memory(session, owner, kept.id, "I like sunny days", robot_visible=True)
+    session.commit()
+    file_queued()
+    session.expire_all()
+    assert sorted(m.text for m in session.scalars(select(Memory))) == ["I like sunny days"]
+
+
 def test_an_expired_suggestion_is_dropped(session):
     owner = with_data(session)
     session.commit()

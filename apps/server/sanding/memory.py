@@ -28,7 +28,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import case, delete, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from .models import Memory, MemorySuggestion, Owner
@@ -274,7 +274,7 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
     return memory, True
 
 
-SUGGESTION_TTL = timedelta(hours=1)  # a suggestion the worker could not file by then is dropped
+SUGGESTION_TTL = timedelta(hours=1)  # the worker drops a suggestion it could not file by then
 
 
 def file_next_suggestion(session: Session) -> bool:
@@ -292,7 +292,8 @@ def file_next_suggestion(session: Session) -> bool:
         return False
     session.delete(suggestion)
     owner = session.get(Owner, suggestion.owner_id)
-    if owner is None:
+    if owner is None:  # unreachable while the foreign key cascades; recorded without one if it happens
+        audit(session, actor="worker", action="memory.suggestion", outcome="rejected", reason="owner_missing")
         return True
     reason = ""
     try:
@@ -309,6 +310,8 @@ def file_next_suggestion(session: Session) -> bool:
                 create_memory(session, owner, suggestion.text, source="robot")
     except (ValueError, NotFound):  # secret-like or instruction-like text, or a duplicate saved meanwhile
         reason = "invalid"
+    except DBAPIError:
+        raise  # a database problem (a lock timeout, a lost connection): roll back and retry next tick
     except Exception:
         log.warning("could not file a robot suggestion; dropped it", exc_info=False)
         reason = "failed"
@@ -345,6 +348,8 @@ def update_memory(session: Session, owner: Owner, memory_id, text: str, robot_vi
         raise ValueError("That preference is already remembered.")
     changed = text != memory.text or robot_visible != memory.robot_visible
     if changed:
+        if text.lower() != memory.text.lower():
+            _drop_queued(session, owner, memory.text)
         memory.text, memory.robot_visible = text, robot_visible
         _record_edit(session, memory)
     if memory.status != "active":
@@ -370,8 +375,20 @@ def delete_memory(session: Session, owner: Owner, memory_id) -> None:
     _ledger_append("delete", memory.id, memory.version)  # durable before the row goes
     audit(session, actor="owner", action="memory.delete", owner_id=owner.id, workspace_id=memory.workspace_id,
           target_type="memory", target_id=memory.id, was_status=memory.status)
+    _drop_queued(session, owner, memory.text)
     session.delete(memory)
     session.flush()
+
+
+def _drop_queued(session: Session, owner: Owner, text: str) -> None:
+    """Drop the robot's queued copies of text the owner just deleted or reworded, so filing cannot
+    bring it back. A copy the worker is filing right now is skipped (it holds the row first, then
+    waits for the owner lock this transaction holds)."""
+    ids = session.scalars(select(MemorySuggestion.id).where(MemorySuggestion.owner_id == owner.id,
+                                                            func.lower(MemorySuggestion.text) == text.lower())
+                          .with_for_update(skip_locked=True)).all()
+    if ids:
+        session.execute(delete(MemorySuggestion).where(MemorySuggestion.id.in_(ids)))
 
 
 def _words(query: str) -> list[str]:
