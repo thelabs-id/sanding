@@ -8,18 +8,20 @@ Runs as a stdio MCP server under sanding.mcp_connector.
 Each call is audited without reminder or memory text, transcripts, arguments or credentials.
 """
 
+import json
 import logging
 import sys
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
+from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
 from . import memory, services
 from .config import settings
 from .db import session_scope
-from .models import AuditEvent, Memory, Owner, Reminder, Workspace
+from .models import Memory, Owner, Reminder, Workspace
 from .scheduling import in_quiet_hours, utcnow
 from .timefmt import label
 
@@ -113,28 +115,11 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
             return {**gate, "saved": False}
         owner, workspace = gate
         common: dict[str, Any] = dict(actor="robot_tool", action=f"tool.{REMEMBER}", owner_id=owner.id, workspace_id=workspace.id)
-        # Lock the owner row and re-read consent: a revocation either commits first (and is seen
-        # here) or waits for this call to finish.
-        services.lock_owner(session, owner)
-        session.refresh(owner)
-        if not (owner.robot_memory_access and owner.robot_memory_approved_at):
-            services.audit(session, outcome="denied", reason="access_disabled", **common, **fields)
-            return {"available": False, "saved": False,
-                    "message": "Robot access to Sanding preferences is turned off. The owner can enable it in the Sanding console."}
-        # A daily allowance counted from accepted calls, whatever they matched: unlike a cap on
-        # waiting rows, it cannot reveal whether a guess matched a memory the robot cannot read.
-        used = session.scalar(select(func.count()).select_from(AuditEvent).where(
-            AuditEvent.owner_id == owner.id, AuditEvent.action == f"tool.{REMEMBER}", AuditEvent.outcome == "ok",
-            AuditEvent.at > utcnow() - timedelta(days=1))) or 0
-        if used >= memory.MAX_ROBOT_SUGGESTIONS_PER_DAY:
-            services.audit(session, outcome="rejected", reason="daily_limit", **common, **fields)
-            return {"saved": False, "message": "Not saved: the robot has suggested enough preferences for today."}
         if not isinstance(preference, str):
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": "Pass the preference as one short sentence."}
         try:
-            with session.begin_nested():
-                saved, created = memory.create_memory(session, owner, preference, source="robot")
+            cleaned = memory.clean_text(preference, "robot")
         except memory.SecretLike:
             services.audit(session, outcome="rejected", reason="secret_like", **common, **fields)
             return {"saved": False, "message": "That looks like a password, code or account number, so Sanding did not "
@@ -142,9 +127,23 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
         except ValueError as error:
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": f"Not saved: {error}"}
-        services.audit(session, outcome="ok", reason="created" if created else "already_known",
-                       target_type="memory", target_id=saved.id, **common, **fields)
-        if not created and saved.status == "active" and saved.robot_visible:
+        # The database files the suggestion (dbroles.py): it locks the owner row and re-reads consent,
+        # so a revocation either commits first or waits; it counts the daily allowance from accepted
+        # calls, whatever they matched, so the robot cannot learn whether a guess matched a memory it
+        # cannot read; and it audits the accepted call.
+        result = session.scalar(sa_text("SELECT public.sanding_robot_suggest(:owner, :text, CAST(:detail AS jsonb))"),
+                                {"owner": owner.id, "text": cleaned, "detail": json.dumps(fields)})
+        if result == "denied":
+            services.audit(session, outcome="denied", reason="access_disabled", **common, **fields)
+            return {"available": False, "saved": False,
+                    "message": "Robot access to Sanding preferences is turned off. The owner can enable it in the Sanding console."}
+        if result == "limit":
+            services.audit(session, outcome="rejected", reason="daily_limit", **common, **fields)
+            return {"saved": False, "message": "Not saved: the robot has suggested enough preferences for today."}
+        if result not in ("created", "known", "known_hidden"):
+            services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
+            return {"saved": False, "message": "Not saved: pass the preference as one short sentence."}
+        if result == "known":
             return {"saved": True, "message": "Sanding already remembers that."}
         # Same answer for new text and for text matching a private or unconfirmed memory:
         # the robot learns nothing about what it cannot read.

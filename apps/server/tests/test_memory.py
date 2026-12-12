@@ -293,17 +293,21 @@ def test_consent_is_checked_inside_the_data_query(session):
 
 
 def test_remember_rechecks_consent_under_the_owner_lock(session, monkeypatch):
-    make_owner(session, memory_access=True)
-    real_lock = services.lock_owner
+    owner = make_owner(session, memory_access=True)
+    session.commit()
+    real_clean = memory.clean_text
 
-    def revoke_then_lock(s, o):
-        with session_scope() as other:  # a settings save that commits before the lock
-            other.get(Owner, o.id).robot_memory_access = False
-        real_lock(s, o)
+    def revoke_then_clean(text, source):
+        # A settings save that commits after the tool's first consent check, just before the
+        # database function locks the owner row and checks again.
+        with session_scope() as other:
+            other.get(Owner, owner.id).robot_memory_access = False
+        return real_clean(text, source)
 
-    monkeypatch.setattr(services, "lock_owner", revoke_then_lock)
-    assert remember("I like rain")["saved"] is False
-    monkeypatch.setattr(services, "lock_owner", real_lock)
+    monkeypatch.setattr(memory, "clean_text", revoke_then_clean)
+    reply = remember("I like rain")
+    monkeypatch.setattr(memory, "clean_text", real_clean)
+    assert reply["saved"] is False and reply["available"] is False
     assert session.scalars(select(Memory)).all() == []
 
 

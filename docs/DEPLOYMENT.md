@@ -54,16 +54,17 @@ Each service connects with only the rights it needs (`apps/server/sanding/dbrole
 |---|---|---|
 | `sanding` (owner) | `migrate`: migrations, `post-restore`, `set-password`, `reset-mfa`; backups | everything |
 | `sanding_app` | `api`, `worker`, CLI commands run through `api` | read and write data; add audit events but never change or delete them; no schema changes |
-| `sanding_tools` | `mcp` and the robot's tool process | read what the three robot tools use (never the password hash or authenticator secret); add memory suggestions, audit events and its heartbeat |
+| `sanding_tools` | `mcp` and the robot's tool process | limited by the database, not only the code: row-level security shows it only robot-visible reminders and confirmed, robot-visible memories, and only while the owner's matching robot consent is on. It never reads the password hash, authenticator secret or audit details. Its one memory write, `sanding_robot_suggest()`, files a suggestion for review and enforces consent and the daily allowance. It writes only its own heartbeat and audit events |
 
 Migration 0006 creates the two roles without a login. Once, after deploying it, give them passwords and move each service to its role:
 ```sh
 cd /opt/sanding/app
 python3 infrastructure/deployment/sanding-db-roles.py   # writes migrate.env first, then app.env and mcp.env; prints nothing secret
 docker compose up -d
-python3 infrastructure/deployment/sanding-db-roles.py --check
+python3 infrastructure/deployment/sanding-db-roles.py --check   # reads the files only
+curl -s http://127.0.0.1:8000/readyz && docker compose ps
 ```
-Running the script again rotates both passwords. If PostgreSQL refuses the change, no file is changed. A later change to the grants goes in a new migration with a new version of the grants; released versions are never edited.
+Running the script again rotates both passwords. Both change in one transaction, PostgreSQL receives only SCRAM verifiers, and the files are replaced only after PostgreSQL accepted the change. If it refuses, nothing changes. A later change to the grants goes in a new migration with a new version of the grants; released versions are never edited.
 
 ## Owner account
 ```sh
@@ -99,15 +100,21 @@ chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
      ```sh
      docker compose stop api worker mcp
      docker compose exec -T postgres dropdb -U sanding sanding && docker compose exec -T postgres createdb -U sanding sanding
-     # On a new host only: the dump grants to the least-privileged roles, which live outside the database.
-     docker compose exec -T postgres psql -U sanding -d sanding -c 'CREATE ROLE sanding_app NOLOGIN' -c 'CREATE ROLE sanding_tools NOLOGIN'
+     # The dump grants to the least-privileged roles, which live in the cluster, not the database:
+     # create any that are missing (a new host, or a lost PostgreSQL volume) before restoring.
+     docker compose exec -T postgres psql -U sanding -d sanding -v ON_ERROR_STOP=1 <<'SQL'
+     DO $$ BEGIN
+       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sanding_app') THEN CREATE ROLE sanding_app NOLOGIN; END IF;
+       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sanding_tools') THEN CREATE ROLE sanding_tools NOLOGIN; END IF;
+     END $$
+     SQL
      age --decrypt -i <key> <backup>.dump.age | docker compose exec -T postgres pg_restore -U sanding -d sanding --no-owner --exit-on-error
      ```
   2. If the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived, keep it: post-restore then replays it precisely. Otherwise download the offsite folder and run `infrastructure/backup/sanding-ledger-install.sh <key> <downloaded-folder>`. The script decrypts every `sanding-*.ledger.age` whose checksum matches and checks that the copies are prefixes of one another. It installs the longest, after checking every record, and creates the ledger directory, which the next step's `migrate` container needs. If the copies disagree it stops, and you pass one chosen copy instead of the folder. If every copy is lost, run it with `--none`. Either way it appends a **gap** record. Changes after the copy are unknown, so post-restore sends **every** memory in a snapshot that predates the gap back to the owner's review list, and none reaches the robot until the owner confirms it again. The gap stays in the ledger and every later copy, so restoring an old dump again later can't skip that review. Snapshots taken after the recovery replay exactly.
   3. Bring the restored schema up to date: `docker compose run --rm migrate` (runs `alembic upgrade head`).
   4. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema or without the ledger. It purges memories deleted after the snapshot and sends memories edited after it back for review, or all memories when the snapshot predates a ledger gap. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
   5. Unless you kept them, set new credentials: `docker compose run --rm -it migrate python -m sanding.cli set-password <username>` and `... reset-mfa <username>`.
-  6. On a new host, run `infrastructure/deployment/sanding-db-roles.py` to give the roles passwords (see [Database roles](#database-roles)).
+  6. If the roles were just created, run `infrastructure/deployment/sanding-db-roles.py` to give them passwords (see [Database roles](#database-roles)).
   7. Start the services and verify identity, reminders and memory in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
 
 ## Tests
@@ -131,3 +138,9 @@ When gitleaks flags a value that is deliberately fake, confirm it matches no rea
 
 ## Rollback
 Redeploy the previous release export and run `docker compose up -d --build`. Migrations are reversible with `docker compose run --rm migrate alembic downgrade <revision>`. Take a backup before any schema change.
+
+Rolling back past migration 0006 after the services moved to their roles takes this order. Releases before 0006 expect every service to connect as the owner, and their `migrate` service reads only `app.env`:
+1. Stop the services: `docker compose stop api worker mcp`.
+2. With the **current** release, which still knows the owner's URL: `docker compose run --rm migrate alembic downgrade 0005`.
+3. Put the owner's URL back: copy `DATABASE_URL` from `migrate.env` into `app.env`, then remove it from `mcp.env` and delete `migrate.env`.
+4. Deploy the previous release and run `docker compose up -d`.

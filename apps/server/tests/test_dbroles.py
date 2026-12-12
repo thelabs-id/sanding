@@ -5,19 +5,21 @@ their own role with real data, and check that each role is refused what it must 
 """
 
 import json
+import uuid
 from datetime import timedelta
 from functools import lru_cache
 
 import pytest
 from psycopg.errors import InsufficientPrivilege
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import ProgrammingError
 
 import sanding.db
 from sanding import dbroles, mcp_connector, mcp_tools, memory, services
+from sanding.models import Memory
 from sanding.scheduling import utcnow
 
-from .conftest import _test_url, make_owner
+from .conftest import _test_url, admin_engine, make_owner
 from .test_mcp_stdio import StdioServer
 
 
@@ -66,8 +68,84 @@ def test_the_robot_tools_work_as_their_role_with_real_data(session):
 def test_the_connector_records_its_state_and_refusals_as_the_tools_role(session, as_tools):
     make_owner(session)
     session.commit()
-    mcp_connector.report(True, 1, since=utcnow().isoformat())
+    mcp_connector.report(True, mcp_connector._generation, since="test")  # the current session's generation
     mcp_tools.audit_call("owner", "rejected", "over_budget", {"dropped_calls": 3})
+    with admin_engine.connect() as conn:
+        assert conn.execute(text("SELECT info->>'since' FROM heartbeats WHERE name = 'mcp_connector'")).scalar() == "test"
+        assert conn.execute(text("SELECT count(*) FROM audit_events WHERE detail->>'reason' = 'over_budget'")).scalar() == 1
+
+
+def tools_sees(sql):
+    with role_engine(dbroles.TOOLS).connect() as conn:
+        return sorted(conn.execute(text(sql)).scalars())
+
+
+def test_the_robot_role_sees_only_what_the_owner_allowed(session):
+    owner = with_data(session)
+    services.create_reminder(session, owner, title="Private one", notes="", due_at=utcnow() + timedelta(hours=3),
+                             recurrence="none", robot_visible=False)
+    memory.create_memory(session, owner, "My doctor is on Thursdays", robot_visible=False)
+    memory.create_memory(session, owner, "I like jazz", source="robot")  # a candidate, not yet confirmed
+    other = make_owner(session, username="other")  # no robot consent at all
+    services.create_reminder(session, other, title="Other owner's", notes="", due_at=utcnow() + timedelta(hours=1),
+                             recurrence="none")
+    memory.create_memory(session, other, "Other owner's preference")
+    session.commit()
+
+    assert tools_sees("SELECT title FROM reminders") == ["Take vitamins"]
+    assert tools_sees("SELECT text FROM memories") == ["I take my coffee without sugar"]
+    assert len(tools_sees("SELECT id FROM reminder_occurrences")) == len(
+        session.execute(text("SELECT id FROM reminder_occurrences o WHERE EXISTS (SELECT 1 FROM reminders r "
+                             "WHERE r.id = o.reminder_id AND r.title = 'Take vitamins')")).all())
+
+    # Turning consent off hides the data at once, whatever the query.
+    owner.robot_reminder_access = False
+    owner.robot_memory_access = False
+    session.commit()
+    assert tools_sees("SELECT title FROM reminders") == []
+    assert tools_sees("SELECT text FROM memories") == []
+    assert tools_sees("SELECT id FROM reminder_occurrences") == []
+
+
+def suggest(owner_id, text_, role=dbroles.TOOLS):
+    with role_engine(role).begin() as conn:
+        return conn.execute(text("SELECT public.sanding_robot_suggest(:o, :t, '{}'::jsonb)"), {"o": owner_id, "t": text_}).scalar()
+
+
+def test_the_suggestion_function_files_candidates_and_bounds_guesses(session):
+    owner = with_data(session)
+    memory.create_memory(session, owner, "My doctor is on Thursdays", robot_visible=False)
+    session.commit()
+    assert suggest(owner.id, "I like walking") == "created"
+    assert suggest(owner.id, "i take my coffee without sugar") == "known"
+    assert suggest(owner.id, "my doctor is on thursdays") == "known_hidden"
+    assert suggest(owner.id, "x" * 281) == "invalid"
+    assert suggest(owner.id, "bell\x07") == "invalid"
+    session.expire_all()
+    created = session.scalars(select(Memory).where(Memory.text == "I like walking")).one()
+    assert (created.status, created.source_type, created.review_reason) == ("candidate", "robot", "robot")
+    # Every accepted call counts, whatever it matched; the allowance then refuses every guess.
+    for i in range(dbroles.SUGGEST_PER_DAY - 3):
+        assert suggest(owner.id, f"Guess number {i}") == "created"
+    assert suggest(owner.id, "my doctor is on thursdays") == "limit"
+    assert suggest(owner.id, "Something new") == "limit"
+
+    owner.robot_memory_access = False
+    session.commit()
+    assert suggest(uuid.uuid4(), "I like tea") == "denied"
+
+
+def test_the_suggestion_function_refuses_without_consent(session):
+    owner = make_owner(session)  # memory access off
+    session.commit()
+    assert suggest(owner.id, "I like tea") == "denied"
+    assert session.scalars(select(Memory)).all() == []
+
+
+def test_frozen_function_limits_match_the_application():
+    assert dbroles.SUGGEST_MAX_TEXT == memory.MAX_TEXT
+    assert dbroles.SUGGEST_PER_DAY == memory.MAX_ROBOT_SUGGESTIONS_PER_DAY
+    assert dbroles.SUGGEST_ACTION == f"tool.{mcp_tools.REMEMBER}"
 
 
 TOOLS_REFUSED = [
@@ -80,6 +158,11 @@ TOOLS_REFUSED = [
     "UPDATE audit_events SET outcome = 'ok'",
     "UPDATE memories SET status = 'active'",
     "DELETE FROM memories",
+    "INSERT INTO memories (id, owner_id, workspace_id, kind, text, source_type, status, version, revision) "
+    "SELECT gen_random_uuid(), owner_id, id, 'preference', 'planted', 'console', 'active', 1, gen_random_uuid() "
+    "FROM workspaces LIMIT 1",
+    "INSERT INTO heartbeats (name, beat_at, info) VALUES ('worker', now(), '{}')",
+    "SELECT at, detail FROM audit_events",
     "INSERT INTO reminders (id) VALUES (gen_random_uuid())",
     "DELETE FROM reminders",
     "SELECT * FROM companion_profiles",
@@ -95,6 +178,9 @@ APP_REFUSED = [
     "DROP TABLE memories",
     "ALTER TABLE owners ADD COLUMN x int",
     "CREATE ROLE intruder",
+    "DELETE FROM owners",
+    "DELETE FROM workspaces",
+    "UPDATE alembic_version SET version_num = '0001'",
 ]
 
 
@@ -102,9 +188,13 @@ APP_REFUSED = [
                          + [(dbroles.APP, s) for s in APP_REFUSED])
 def test_each_role_is_refused_what_it_must_never_do(session, role, statement):
     with_data(session)
+    with admin_engine.begin() as conn:  # alembic_version exists in a migrated database
+        conn.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num varchar(32) PRIMARY KEY)"))
+        dbroles.apply(conn)
     with role_engine(role).connect() as conn:
         with pytest.raises(ProgrammingError) as refused:
             conn.execute(text(statement))
+        # Refused by a privilege, or by a row-level security check on a row it may not write.
         assert isinstance(refused.value.orig, InsufficientPrivilege)
 
 
