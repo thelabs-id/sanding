@@ -22,7 +22,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
-from .. import measures, memory, security, services
+from .. import logsafe, measures, memory, security, services
 from ..config import settings
 from ..db import session_factory
 from ..models import Heartbeat, Owner
@@ -52,6 +52,8 @@ class QuietHealthProbes(logging.Filter):
 
 
 logging.getLogger("uvicorn.access").addFilter(QuietHealthProbes())
+# Uvicorn logs unhandled errors (after the generic 500 page) with their text, which can quote personal data.
+logsafe.install(logging.getLogger("uvicorn.error"), log)
 templates.env.globals.update(label=label, input_value=input_value, clock=clock, day=day, when=when, zone=zone,
                              phrase=phrase, edit_value=edit_value)
 NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/memory", "Memory"), ("/identity", "Companion"),
@@ -198,11 +200,8 @@ def ip_attempt(ip: str) -> float | None:
     """Count an attempt before checking it, so a burst in flight is limited too. None means throttled."""
     now = time.time()
     with _ip_lock:
-        if len(_ip_failures) > IP_TRACKED_MAX:  # address churn must not grow memory without bound
-            for key in [k for k, stamps in _ip_failures.items() if not stamps or now - stamps[-1] >= IP_WINDOW]:
-                del _ip_failures[key]
-            if len(_ip_failures) > IP_TRACKED_MAX:
-                return None  # still full of live entries: refuse rather than forget throttled addresses
+        if ip not in _ip_failures and len(_ip_failures) >= IP_TRACKED_MAX:
+            _make_room(now)  # address churn must not grow memory, nor block addresses already tracked
         recent = [t for t in _ip_failures.get(ip, []) if now - t < IP_WINDOW]
         if len(recent) >= IP_LIMIT:
             _ip_failures[ip] = recent
@@ -210,6 +209,17 @@ def ip_attempt(ip: str) -> float | None:
         recent.append(now)
         _ip_failures[ip] = recent
         return now
+
+
+def _make_room(now: float) -> None:
+    """Called with the lock held when a new address arrives at capacity: drop expired entries, then
+    the longest-idle ones. Each address keeps its own quota; nobody is refused because others arrived."""
+    for key in [k for k, stamps in _ip_failures.items() if not stamps or now - stamps[-1] >= IP_WINDOW]:
+        del _ip_failures[key]
+    excess = len(_ip_failures) - IP_TRACKED_MAX * 9 // 10
+    if excess > 0:
+        for key in sorted(_ip_failures, key=lambda k: _ip_failures[k][-1])[:excess]:
+            del _ip_failures[key]
 
 
 def ip_succeeded(ip: str, stamp: float) -> None:
@@ -502,6 +512,9 @@ def save_settings(request: Request, timezone: str = Form(""), quiet_start: str =
     # Lock and re-read the owner, so a withdrawal saved meanwhile is seen instead of a stale approval.
     services.lock_owner(session, owner)
     session.refresh(owner)
+    if request.session.get("epoch") != owner.session_epoch:  # signed out everywhere while this was in flight
+        request.session.clear()
+        raise LoginRequired()
     granting = (access and not owner.robot_access_approved_at) or (memory_access and not owner.robot_memory_approved_at)
     if granting and time.time() - request.session.get("auth_at", 0) > GRANT_FRESH_SECONDS:
         flash(request, "Settings not saved: sharing data with the vendor needs a recent sign-in. Sign out, sign in "

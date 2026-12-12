@@ -10,8 +10,6 @@ Each call is audited without reminder or memory text, transcripts, arguments or 
 
 import logging
 import sys
-import time
-from collections import deque
 from datetime import timedelta
 from typing import Any
 
@@ -25,7 +23,6 @@ from .models import AuditEvent, Memory, Owner, Reminder, Workspace
 from .scheduling import in_quiet_hours, utcnow
 from .timefmt import label
 
-log = logging.getLogger("sanding.mcp_tools")
 TOOL = "sanding_reminders"
 DESCRIPTION = """Get the owner's Sanding reminders: those due now and those coming up in the next 7 days.
 Use when the user asks about their reminders, schedule or what they need to do.
@@ -194,52 +191,15 @@ def reminders_for(username: str, fields: dict | list) -> dict:
                 "held_for_quiet_hours": held, "summary": summary}
 
 
-class CallBudget:
-    """Calls the vendor's agent may make, checked before any database work (a malfunctioning or
-    compromised agent must not drain data, the database or the audit log). Over-budget calls are
-    refused without touching the database; one aggregate audit row per minute records how many."""
-
-    def __init__(self, per_minute: int = 20, per_day: int = 400, clock=time.monotonic):
-        self.per_minute, self.per_day, self.clock = per_minute, per_day, clock
-        self.calls: deque[float] = deque()
-        self.dropped, self.reported_at = 0, None
-
-    def allow(self) -> bool:
-        now = self.clock()
-        while self.calls and now - self.calls[0] >= 86400:
-            self.calls.popleft()
-        last_minute = sum(1 for t in reversed(self.calls) if now - t < 60)  # stops counting early in practice
-        if last_minute >= self.per_minute or len(self.calls) >= self.per_day:
-            self.dropped += 1
-            return False
-        self.calls.append(now)
-        return True
-
-    def report_due(self) -> int:
-        """Dropped calls to report now (at most once a minute), or 0."""
-        now = self.clock()
-        if self.dropped and (self.reported_at is None or now - self.reported_at >= 60):
-            count, self.dropped, self.reported_at = self.dropped, 0, now
-            return count
-        return 0
-
-
 def serve() -> None:
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
 
     username = settings().mcp_owner
-    budget = CallBudget()
     received = {"fields": clean_fields({})}
 
     class ScopedMCP(FastMCP):
         async def call_tool(self, name, arguments):
-            if not budget.allow():
-                dropped = budget.report_due()
-                if dropped:
-                    log.warning("refused %d robot tool calls over the call budget", dropped)
-                    audit_call(username, "rejected", "over_budget", {"dropped_calls": dropped})
-                raise ToolError("Too many requests to Sanding right now. Try again later.")
             if name not in DECLARED:  # the vendor's tool name is never logged or stored
                 audit_call(username, "rejected", "unknown_tool", clean_fields(arguments, frozenset()))
                 raise ToolError("Unknown tool.")
@@ -272,4 +232,7 @@ def serve() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from . import logsafe
+
+    logsafe.install()  # exception text can quote personal data
     serve()

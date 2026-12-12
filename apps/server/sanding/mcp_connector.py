@@ -19,11 +19,13 @@ import signal
 import sys
 import threading
 import time
+from collections import deque
 from urllib.parse import parse_qsl, urlsplit
 
 import websockets
 from sqlalchemy.dialects.postgresql import insert
 
+from .config import settings
 from .db import session_scope
 from .models import Heartbeat
 from .scheduling import utcnow
@@ -106,23 +108,106 @@ def report(connected: bool, generation: int | None = None, **info) -> None:
         log.warning("could not record connector state", exc_info=False)
 
 
-def one_line(message: str | bytes) -> bytes | None:
-    """A frame becomes exactly one stdio record: one parsed JSON-RPC object (or batch) re-serialized
-    on one line. Anything else is dropped, so embedded newlines cannot split or inject records."""
+def parse_frame(message: str | bytes) -> dict | list | None:
+    """One frame, one JSON-RPC message (an object, or a batch of objects); None for anything else."""
     try:
         value = json.loads(message)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeError, RecursionError):
         return None
-    if not isinstance(value, dict | list):
-        return None
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+    if isinstance(value, dict) or (isinstance(value, list) and value and all(isinstance(v, dict) for v in value)):
+        return value
+    return None
 
 
-async def pump_ws_to_child(ws, child):
+def one_line(value: dict | list) -> bytes | None:
+    """Re-serialized on exactly one line, so embedded newlines cannot split or inject stdio records.
+    None when it cannot be represented faithfully (a number beyond float range, a lone surrogate)."""
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode() + b"\n"
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+
+
+class CallBudget:
+    """Tool calls the vendor's agent may make, admitted in the connector before they reach the tool
+    process, so the allowance survives reconnects (it resets only when the connector restarts).
+    Refused calls never reach the database; one aggregate audit row a minute records how many."""
+
+    def __init__(self, per_minute: int = 20, per_day: int = 400, clock=time.monotonic):
+        self.per_minute, self.per_day, self.clock = per_minute, per_day, clock
+        self.calls: deque[float] = deque()
+        self.dropped, self.reported_at = 0, None
+
+    def take(self, count: int = 1) -> bool:
+        """Admit all `count` calls, or none of them."""
+        now = self.clock()
+        while self.calls and now - self.calls[0] >= 86400:
+            self.calls.popleft()
+        last_minute = 0
+        for t in reversed(self.calls):  # newest first: stops at the first call older than a minute
+            if now - t >= 60:
+                break
+            last_minute += 1
+        if last_minute + count > self.per_minute or len(self.calls) + count > self.per_day:
+            self.dropped += count
+            return False
+        self.calls.extend([now] * count)
+        return True
+
+    def report_due(self) -> int:
+        """Dropped calls to report now (at most once a minute), or 0."""
+        now = self.clock()
+        if self.dropped and (self.reported_at is None or now - self.reported_at >= 60):
+            count, self.dropped, self.reported_at = self.dropped, 0, now
+            return count
+        return 0
+
+
+BUDGET = CallBudget()  # one for the connector's lifetime: reconnecting does not refill it
+OVER_BUDGET = "Too many requests to Sanding right now. Try again later."
+
+
+def refusals(value: dict | list) -> list[dict]:
+    """Responses for a message refused by the budget: a tool error for each call, an error otherwise."""
+    replies = []
+    for item in value if isinstance(value, list) else [value]:
+        if "id" not in item:  # a notification gets no response
+            continue
+        if item.get("method") == "tools/call":
+            replies.append({"jsonrpc": "2.0", "id": item["id"],
+                            "result": {"content": [{"type": "text", "text": OVER_BUDGET}], "isError": True}})
+        else:
+            replies.append({"jsonrpc": "2.0", "id": item["id"], "error": {"code": -32000, "message": OVER_BUDGET}})
+    return replies
+
+
+async def report_refused(budget: CallBudget) -> None:
+    dropped = budget.report_due()
+    if not dropped:
+        return
+    log.warning("refused %d robot tool calls over the call budget", dropped)
+    try:
+        from .mcp_tools import audit_call
+
+        await asyncio.to_thread(audit_call, settings().mcp_owner, "rejected", "over_budget", {"dropped_calls": dropped})
+    except Exception:
+        log.warning("could not record refused tool calls", exc_info=False)
+
+
+async def pump_ws_to_child(ws, child, budget: CallBudget = BUDGET):
     async for message in ws:
-        record = one_line(message)
-        if record is None:
+        value = parse_frame(message)
+        record = one_line(value) if value is not None else None
+        if value is None or record is None:
             log.warning("dropped a malformed frame from the access point")  # never its content
+            continue
+        items = value if isinstance(value, list) else [value]
+        calls = sum(1 for item in items if item.get("method") == "tools/call")
+        if calls and not budget.take(calls):
+            replies = refusals(value)
+            if replies:
+                await ws.send(json.dumps(replies if isinstance(value, list) else replies[0]))
+            await report_refused(budget)
             continue
         child.stdin.write(record)
         await child.stdin.drain()
@@ -183,14 +268,14 @@ async def run(endpoint: str, command: list[str], stop: asyncio.Event) -> None:
             await session(endpoint, command, stop)
             if not stop.is_set():
                 log.warning("access point session ended")
-            # Reset only after a sustained session: repeated short sessions must not respawn at once.
-            if time.monotonic() - started >= HEALTHY_SESSION_SECONDS:
-                backoff = 1
         except Exception as error:
             # Never log the error text: it can quote the URL or a vendor-supplied close reason.
             code = getattr(getattr(error, "rcvd", None), "code", None)
             log.warning("access point session failed: %s%s", type(error).__name__,
                         f" (close code {code})" if code is not None else "")
+        # Reset only after a sustained session, however it ended: short sessions must not respawn at once.
+        if time.monotonic() - started >= HEALTHY_SESSION_SECONDS:
+            backoff = 1
         await asyncio.to_thread(report, False, since=utcnow().isoformat(timespec="seconds"))
         if stop.is_set():
             break

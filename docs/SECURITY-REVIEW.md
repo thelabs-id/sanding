@@ -1,6 +1,6 @@
 # R1 security review
 
-Evidence for the R1 release gate's security checks (ROADMAP R1 gate, SECURITY.md). Reviewed 2026-12-12 on `main` at 666bb41 plus the fixes listed below.
+Evidence for the R1 release gate's security checks (ROADMAP R1 gate, SECURITY.md). The code was reviewed on 2026-12-12 at `main` 666bb41, and the fixes below were reviewed on branch `r1-security`. The live checks were made on 2026-12-12 against the deployed revision a921a03 (before these fixes). Repeat them after each deploy.
 
 **Method**
 - An independent, read-only code review of `apps/server`, the Dockerfile, Compose and `infrastructure/`, checked against SECURITY.md, ARCHITECTURE.md and REQUIREMENTS.md.
@@ -12,7 +12,14 @@ Evidence for the R1 release gate's security checks (ROADMAP R1 gate, SECURITY.md
   - error pages and hidden endpoints;
   - container settings and file permissions.
 
-**Result:** not yet passing. All code findings are fixed, apart from the database-role split. The remaining open items are host hardening that needs the owner's SSH key, the database-role split, and items that depend on the backup and offsite decision.
+**Result:** not yet passing. These items remain open:
+- two owner decisions: approving the vendor route's caller-binding limit (#2), and removing the public R0 bench route (#5);
+- host hardening that needs the owner's SSH key first (H1, H2);
+- the database-role split (#4b);
+- the Caddy body limit (#9);
+- items that depend on the backup and offsite decision (#6, #7, #16).
+
+Every other code finding is fixed.
 
 ## Verified controls
 
@@ -21,12 +28,12 @@ Evidence for the R1 release gate's security checks (ROADMAP R1 gate, SECURITY.md
 | Password storage | Argon2, 12–1024 characters, a dummy verification for unknown usernames, at most two checks at once (`security.py`, `web/app.py`). |
 | Second factor | A TOTP secret encrypted with Fernet, a ±1 step window, and a monotonic accepted-step counter under a row lock, so codes cannot be replayed. `reset-mfa` revokes sessions. |
 | Sessions | A signed cookie: `Secure`, `HttpOnly`, `SameSite=Strict`, 12 h absolute age. An epoch in the database lets sign-out, password change or MFA reset end every session. Session state is cleared at each login step (no fixation). Checked live. |
-| CSRF | All 15 POST routes check a random session-bound token in constant time, plus the Origin header when present. A login POST without a token gets 403 (live). |
+| CSRF | All 16 POST routes check a random session-bound token in constant time, plus the Origin header when present. A login POST without a token gets 403 (live). |
 | Browser hardening | Jinja autoescaping, with no `\|safe` in templates. CSP with scripts disabled, `frame-ancestors 'none'`, nosniff, Referrer-Policy and Permissions-Policy. HSTS for one year at Caddy. No caller-supplied redirect targets. Checked live. |
 | Authorization | The owner is taken from the session, never the request. Memory, reminder, occurrence and voice-trial IDs are scoped by owner and personal workspace. |
 | Robot tools | Both data grants are off by default and approved separately, and consent is re-read inside each query. Private and unconfirmed memories never leave. Results are minimised. Robot suggestions wait for console confirmation, with 20 a day. The audit log records counts only, never arguments. The endpoint credential is redacted from logs and withheld from the tool process. |
 | TLS | TLS 1.3 negotiated, and TLS 1.0 and 1.1 refused. Let's Encrypt certificate valid to 2027-03-11. HTTP redirects to HTTPS (live). |
-| Exposure | Only 22, 80 and 443 are public. The API, PostgreSQL, the Caddy admin and the R0 services listen on loopback or the Docker network only. `/docs`, `/openapi.json` and `/redoc` are disabled (404). |
+| Exposure | Only 22, 80 and 443 are listening publicly. The API, PostgreSQL, the Caddy admin and the R0 services listen on loopback or the Docker network only. The R0 bench bridge is still publicly reachable through Caddy's `/xiaozhi/*` route (#5). `/docs`, `/openapi.json` and `/redoc` are disabled (404). |
 | Containers | The app runs as UID 10001 on a read-only root filesystem, with all capabilities dropped and `no-new-privileges`. Memory limits are set and no Docker socket is mounted (live). |
 | Secrets at rest | `/etc/sanding/*.env` are root- or group-only (the only world-readable file is the public certificate). The database password was rotated on 2026-12-12 after it appeared in session output; the old password is rejected. |
 | Host updates | unattended-upgrades is enabled, no updates are pending and no reboot is required (live). |
@@ -40,20 +47,20 @@ P0 = exploitable now, P1 = before the pilot, P2 = should fix, P3 = hardening.
 |---|---|---|---|
 | 1 | P0 | Anyone who knew the username could lock the only owner out by sending wrong passwords, and keep the lock going. | **Fixed.** Wrong passwords no longer count towards the lock; they are bounded by the per-address throttle, Argon2 and the second factor. Only wrong codes lock the account, which needs the password, and attempts while locked neither count nor extend the lock. |
 | 2 | P1 | The vendor access point maps every call to the configured owner. Sanding cannot tell which device or speaker asked. | **Open: owner approval.** This is inherent to the factory route (ADR 0001). Approve it as a known limitation, and run a revocation drill: turn both grants off, rotate the vendor endpoint, and confirm the old one fails. |
-| 3 | P1 | No call budget at the robot tool boundary. | **Fixed.** 20 calls a minute and 400 a day, refused before any database work. One aggregate audit row a minute records refused calls. |
+| 3 | P1 | No call budget at the robot tool boundary. | **Fixed.** The connector admits 20 tool calls a minute and 400 a day, counting known and unknown tools, before they reach the tool process. The budget lasts for the connector's lifetime, so reconnecting does not refill it; restarting the container does. Refused calls get a tool error and do no database work, apart from one aggregate audit row a minute. |
 | 4 | P1 | The robot connector and the worker held the console's session-signing and encryption keys. | **Fixed:** Compose withholds both keys from them. |
 | 4b | P1 | All services use the PostgreSQL bootstrap superuser. | **Open: next work.** Separate roles for migrations, the app and the robot tools, each limited to what it needs. |
 | 5 | P1 | Caddy publicly routes `/xiaozhi/*` to the R0 bench bridge. | **Open: owner decision.** It is protected by a 32-character pairing code and device token, but no longer needed on the factory route. Recommended: remove the route and stop the R0 services. |
 | 6 | P1 | The restore drill proves a database import, not full recovery. | **Open: blocked on backups.** The gate drill must use a copy retrieved from offsite, time retrieval through console sign-in, and check the restored state. It needs the backup key and destination. |
 | 7 | P1 | Backup files have checksums but no proof of who produced them. | **Open: with backup setup.** Sign a manifest with a key kept apart from the backup store, and use immutable retention at the destination. |
-| 8 | P2 | The API trusted forwarded client addresses from any peer, and the throttle map was unbounded. | **Fixed.** Forwarded addresses are trusted only from the Docker gateway (Caddy's path in), and the map is pruned with a cap. |
+| 8 | P2 | The API trusted forwarded client addresses from any peer, and the throttle map was unbounded. | **Fixed.** Forwarded addresses are trusted only from the Docker gateway, which is Caddy's path in, or from `SANDING_FORWARDED_ALLOW_IPS`. The console refuses to start if neither is found. At its cap of 10,000 addresses the map drops expired, then longest-idle, entries; every address keeps its own quota and nobody is refused because others arrived. **Deploy check:** a login POST through the public URL must reach the password check, not fail with 403, and the access log must show the real client address, not the gateway. |
 | 9 | P2 | No request-body limit before form parsing. | **Open: deploy step.** Add `request_body { max_size 64KB }` to the Caddy site. |
 | 10 | P2 | Opening `/login` signed the browser out without a CSRF check. | **Fixed:** a signed-in session is redirected to the dashboard instead. |
-| 11 | P2 | Granting vendor access used a session up to 12 h old and a stale settings snapshot. | **Fixed.** A new grant needs a sign-in from the last 15 minutes, and the owner row is locked and re-read, so a withdrawal saved meanwhile wins. |
-| 12 | P2 | Voice trials were scoped by owner only. | **Fixed:** scoped by the personal workspace too. Identity and audit queries are owner-scoped, which is correct while each owner has one workspace (R2 adds more). |
-| 13 | P2 | The relay passed raw frames to stdio, so embedded newlines could split one frame into several records, and short sessions reset the backoff. | **Fixed.** Each frame is parsed and re-serialised as one JSON record, and anything else is dropped unlogged. The backoff resets only after a 5-minute session. |
-| 14 | P2 | Memory searches in access-log query strings, SQL parameters in tracebacks, and 500 responses without security headers. | **Fixed.** The access log keeps the path only, SQLAlchemy hides parameters, and errors return a generic page with the full header set. |
-| 15 | P2 | The drill database sat on the default bridge with a fixed password, and cleanup failures were silent. | **Fixed.** `--network none`, a per-run password, volumes removed, and a warning if cleanup fails. |
+| 11 | P2 | Granting vendor access used a session up to 12 h old and a stale settings snapshot. | **Fixed.** A new grant needs a sign-in from the last 15 minutes and an explicit terms confirmation. The owner row is locked and re-read, and the session epoch is checked again under the lock, so a sign-out everywhere that commits first ends the request. A stale form cannot reuse a withdrawn approval. A new, freshly authenticated, explicit grant is honoured even after an earlier withdrawal, because it is the owner's latest choice. |
+| 12 | P2 | Voice trials were scoped by owner only. | **Fixed:** scoped by the personal workspace too. **Residual (P3, before R2 adds workspaces):** identity and audit queries are owner-scoped only; occurrence reads join the reminder by ID alone; and the schema does not force an occurrence's owner and workspace to match its reminder's. None of this is reachable while each owner has one workspace. |
+| 13 | P2 | The relay passed raw frames to stdio, so embedded newlines could split one frame into several records, and short sessions reset the backoff. | **Fixed.** Each frame must parse as one JSON-RPC object or a non-empty batch of objects, and is re-serialised on one line. Frames that cannot be represented faithfully (a number beyond float range, a lone surrogate, excessive nesting) are dropped, with a content-free warning. The backoff resets only after a session lasting at least 5 minutes, however it ended. |
+| 14 | P2 | Memory searches in access-log query strings, SQL parameters in tracebacks, and 500 responses without security headers. | **Fixed.** The access log keeps the path only, and SQLAlchemy hides bound parameters. Logged exceptions in the console, worker and tool process keep only the exception type, its cause chain and code locations, never the message, which can quote values (`logsafe.py`). Errors return a generic page with the full header set. |
+| 15 | P2 | The drill database sat on the default bridge with a fixed password, and cleanup failures were silent. | **Fixed.** `--network none`, a per-run password, and the container is removed with its volume. Once the container has been created, any removal failure, including Docker being down, is reported, and the drill exits with status 4. Seven volumes left by earlier test drills were removed. |
 | 16 | P3 | The ledger sync can leave a plaintext temporary file on a crash. | Open, with backup setup. |
 | 17 | P3 | No distribution hashes in the lock, mutable image tags, and test code in the production image. | Open: hardening backlog. |
 

@@ -13,7 +13,7 @@ import urllib.request
 
 from sqlalchemy.dialects.postgresql import insert
 
-from . import measures
+from . import logsafe, measures
 from .config import settings
 from .db import session_scope
 from .models import Heartbeat
@@ -74,6 +74,7 @@ def tick() -> tuple[int, int]:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logsafe.install()  # exception text can quote personal data
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     interval = settings().worker_interval
