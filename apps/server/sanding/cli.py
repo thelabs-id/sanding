@@ -21,12 +21,12 @@ import sys
 
 import qrcode
 from cryptography.fernet import Fernet
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from . import measures, security, services
 from .db import session_scope
-from .models import MemorySuggestion, Owner
+from .models import CapabilityApproval, CapabilityGrant, MemorySuggestion, Owner
 
 
 def read_password() -> str:
@@ -183,6 +183,10 @@ def post_restore(keep_credentials: bool = False) -> None:
         # Robot suggestions queued before the snapshot were made under an approval that no longer
         # stands (backups leave the queue's rows out anyway).
         session.execute(delete(MemorySuggestion))
+        # Turn off capability grants and expire pending/approved actions from before the snapshot.
+        session.execute(update(CapabilityGrant).values(enabled=False, grant_level="L0", approved_at=None))
+        session.execute(update(CapabilityApproval).where(CapabilityApproval.status.in_(("pending", "approved")))
+                        .values(status="expired"))
         owners = list(session.scalars(select(Owner).with_for_update()))
         for owner in owners:
             # A random epoch matches no cookie issued before or after the snapshot.

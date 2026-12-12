@@ -298,3 +298,76 @@ class MissedDispatch(Base):
     reminder_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("reminders.id", ondelete="SET NULL"))
     scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     abandoned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class CapabilityGrant(Base):
+    """Per-capability, workspace-scoped policy grant (CAP-01, CAP-02). Deny by default (L0, disabled)."""
+
+    __tablename__ = "capability_grants"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "workspace_id", "capability", name="uq_capability_grant"),
+        CheckConstraint("grant_level in ('L0', 'L1', 'L2', 'L3', 'L4', 'L5')", name="grant_level_known"),
+        CheckConstraint("max_calls_per_hour between 1 and 1000", name="max_calls_per_hour_range"),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    capability: Mapped[str] = mapped_column(String(64), nullable=False)
+    grant_level: Mapped[str] = mapped_column(String(8), default="L0", server_default="L0", nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    allowed_providers: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    config: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    max_calls_per_hour: Mapped[int] = mapped_column(Integer, default=30, server_default="30", nullable=False)
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class CapabilityApproval(Base):
+    """Single-use owner approval bound to exact owner, workspace, capability and arguments (CAP-03)."""
+
+    __tablename__ = "capability_approvals"
+    __table_args__ = (
+        CheckConstraint("status in ('pending', 'approved', 'denied', 'consumed', 'expired')",
+                        name="approval_status_known"),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    capability: Mapped[str] = mapped_column(String(64), nullable=False)
+    arguments: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    action_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    nonce: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending", nullable=False)
+    reason: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    requested_by: Mapped[str] = mapped_column(String(32), default="owner", nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created()
+
+
+class CapabilityExecution(Base):
+    """Redacted durable execution record for capability invocations (CAP-01, UI-02)."""
+
+    __tablename__ = "capability_executions"
+    __table_args__ = (
+        CheckConstraint("outcome in ('ok', 'denied', 'rejected', 'approval_required', 'error')",
+                        name="execution_outcome_known"),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    capability: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor: Mapped[str] = mapped_column(String(32), nullable=False)
+    grant_level: Mapped[str] = mapped_column(String(8), default="L0", nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("capability_approvals.id", ondelete="SET NULL"))
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
+                                                 nullable=False, index=True)

@@ -22,7 +22,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
-from .. import logsafe, measures, memory, security, services
+from .. import capabilities, logsafe, measures, memory, security, services
 from ..config import settings
 from ..db import session_factory
 from ..models import Heartbeat, Owner
@@ -56,8 +56,8 @@ logging.getLogger("uvicorn.access").addFilter(QuietHealthProbes())
 logsafe.install(logging.getLogger("uvicorn.error"), log)
 templates.env.globals.update(label=label, input_value=input_value, clock=clock, day=day, when=when, zone=zone,
                              phrase=phrase, edit_value=edit_value)
-NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/memory", "Memory"), ("/identity", "Companion"),
-       ("/settings", "Settings"), ("/measurements", "Measurements"), ("/audit", "Audit"))
+NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/memory", "Memory"), ("/capabilities", "Capabilities"),
+       ("/identity", "Companion"), ("/settings", "Settings"), ("/measurements", "Measurements"), ("/audit", "Audit"))
 RECURRENCE_TEXT = {"none": "Once", "daily": "Every day", "weekdays": "Weekdays", "weekly": "Every week"}
 templates.env.globals.update(NAV=NAV, RECURRENCE_TEXT=RECURRENCE_TEXT)
 
@@ -666,3 +666,135 @@ def voice_trial_delete(request: Request, trial_id: str, csrf: str = Form(""), ow
         raise HTTPException(404, "Trial not found.")
     flash(request, "Trial removed.")
     return back("/measurements#voice")
+
+
+# --- Capabilities and approvals (CAP-01, CAP-02, CAP-03, UI-02) ------------------
+
+def _fresh_auth(request: Request) -> bool:
+    return (time.time() - float(request.session.get("auth_at", 0))) <= GRANT_FRESH_SECONDS
+
+
+@app.get("/capabilities", response_class=HTMLResponse)
+def capabilities_page(request: Request, owner=Depends(current_owner), session=Depends(db)):
+    workspace = services.personal_workspace(session, owner)
+    grants = capabilities.list_grants(session, owner, workspace)
+    specs = list(capabilities.REGISTRY.values())
+    approvals = capabilities.list_approvals(session, owner, workspace)
+    executions = capabilities.recent_executions(session, owner, workspace)
+    return page(
+        request, "capabilities.html", owner=owner, workspace=workspace, specs=specs, grants=grants,
+        approvals=approvals, executions=executions, levels=capabilities.GRANT_LEVELS,
+        level_labels=capabilities.LEVEL_LABELS, level_rank=capabilities.LEVEL_RANK,
+    )
+
+
+@app.post("/capabilities/{capability}/grant")
+async def capability_grant_save(request: Request, capability: str, owner=Depends(current_owner), session=Depends(db)):
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf", "")))
+    spec = capabilities.get_spec(capability)
+    if spec is None:
+        raise HTTPException(404, "Capability not found.")
+    workspace = services.personal_workspace(session, owner)
+    services.lock_owner(session, owner)
+    session.refresh(owner)
+    if request.session.get("epoch") != owner.session_epoch:
+        request.session.clear()
+        raise LoginRequired()
+    enabled = str(form.get("enabled", "")) == "on"
+    grant_level = str(form.get("grant_level", "L0")).strip()
+    providers = [str(p) for p in form.getlist("providers")]
+    max_calls_raw = str(form.get("max_calls_per_hour", str(spec.default_max_calls_per_hour))).strip()
+    config: dict[str, object] = {}
+    if capability == capabilities.WEATHER:
+        config = {
+            "location": str(form.get("location", "")),
+            "latitude": str(form.get("latitude", "")),
+            "longitude": str(form.get("longitude", "")),
+        }
+    try:
+        max_calls = int(max_calls_raw)
+        capabilities.save_grant(
+            session, owner, workspace, capability,
+            enabled=enabled, grant_level=grant_level, allowed_providers=providers,
+            config=config, max_calls_per_hour=max_calls,
+            terms_reviewed=str(form.get("terms_reviewed", "")) == "on",
+            fresh_auth=_fresh_auth(request),
+        )
+    except (ValueError, capabilities.PolicyError) as error:
+        session.rollback()
+        flash(request, f"Capability not saved: {error}", "error")
+        return back("/capabilities")
+    flash(request, f"Saved grant for {spec.title}.")
+    return back("/capabilities")
+
+
+@app.post("/capabilities/weather.forecast/test")
+def capability_weather_test(request: Request, csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db)):
+    check_csrf(request, csrf)
+    workspace = services.personal_workspace(session, owner)
+    result = capabilities.execute(session, owner, workspace, capabilities.WEATHER, {"days": 1}, actor="owner")
+    if result.outcome == "ok":
+        cur = result.data["current"]
+        flash(request, f"Weather ({result.provider}): {result.data['location']} — {cur['condition']}, "
+                       f"{cur['temperature_c']}°C.")
+    else:
+        flash(request, f"Weather check {result.outcome}: {result.reason.replace('_', ' ')}.", "error")
+    return back("/capabilities")
+
+
+@app.post("/capabilities/approvals/{approval_id}/decide")
+def capability_approval_decide(request: Request, approval_id: str, decision: str = Form(""), csrf: str = Form(""),
+                               owner=Depends(current_owner), session=Depends(db)):
+    check_csrf(request, csrf)
+    if decision not in ("approve", "deny"):
+        flash(request, "Unknown approval decision.", "error")
+        return back("/capabilities#approvals")
+    workspace = services.personal_workspace(session, owner)
+    services.lock_owner(session, owner)
+    session.refresh(owner)
+    if request.session.get("epoch") != owner.session_epoch:
+        request.session.clear()
+        raise LoginRequired()
+    try:
+        aid = uuid.UUID(approval_id)
+        approval = capabilities.decide_approval(
+            session, owner, workspace, aid, approve=decision == "approve", fresh_auth=_fresh_auth(request),
+        )
+    except ValueError:
+        raise HTTPException(404, "Approval request not found.") from None
+    except services.NotFound:
+        raise HTTPException(404, "Approval request not found.") from None
+    except capabilities.PolicyError as error:
+        flash(request, str(error), "error")
+        return back("/capabilities#approvals")
+    flash(request, f"Approval {approval.status}.")
+    return back("/capabilities#approvals")
+
+
+@app.post("/capabilities/approvals/{approval_id}/execute")
+def capability_approval_execute(request: Request, approval_id: str, csrf: str = Form(""),
+                                owner=Depends(current_owner), session=Depends(db)):
+    check_csrf(request, csrf)
+    workspace = services.personal_workspace(session, owner)
+    try:
+        aid = uuid.UUID(approval_id)
+    except ValueError:
+        raise HTTPException(404, "Approval request not found.") from None
+    from ..models import CapabilityApproval
+
+    approval = session.scalar(select(CapabilityApproval).where(
+        CapabilityApproval.id == aid, CapabilityApproval.owner_id == owner.id,
+        CapabilityApproval.workspace_id == workspace.id,
+    ))
+    if approval is None:
+        raise HTTPException(404, "Approval request not found.")
+    result = capabilities.execute(
+        session, owner, workspace, approval.capability, dict(approval.arguments),
+        actor="owner", approval_id=approval.id, approval_nonce=approval.nonce,
+    )
+    if result.outcome == "ok":
+        flash(request, f"Executed {approval.capability} using single-use approval.")
+    else:
+        flash(request, f"Execution {result.outcome}: {result.reason.replace('_', ' ')}.", "error")
+    return back("/capabilities#approvals")

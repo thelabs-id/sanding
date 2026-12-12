@@ -84,7 +84,7 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
 |---|---|---|
 | **R0** | Feasibility spike on real hardware | ✅ Closed. Pilot route chosen in [ADR 0001](docs/adr/0001-pilot-voice-route.md). |
 | **R1** | Talking companion: personal pilot | 🟡 Foundation built and deployed. Device checks and pilot still open. |
-| **R2** | Working companion: first useful read-only capability | ⬜ Planned |
+| **R2** | Working companion: capability registry, L1–L5 grants, bound approvals & first read-only external capability | 🟡 Capability platform (`CAP-01`–`03`, `UI-02`) and zero-account weather (`sanding_weather`) built; broader R2 (`MEM-03`, `WS-02`, `TASK-02`, `PRO-02`) planned |
 | **R3** | Proactive companion: briefings, delegation, adaptation | ⬜ Planned |
 
 ### Built and tested
@@ -111,6 +111,13 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   own switch and consent under **Settings → Robot memory**. The robot can look
   up confirmed preferences and suggest new ones. A suggestion waits for the
   owner's confirmation and is never used before that. Secrets are refused.
+- **Capabilities, L1–L5 grants & bound approvals (R2 slice).** The
+  **Capabilities** page manages workspace-scoped, deny-by-default capability
+  grants (`L0`–`L5`), provider allowlists, hourly limits and single-use
+  approvals bound by SHA-256 hash and nonce to exact owner, workspace,
+  capability and arguments (`CAP-01`–`03`, `UI-02`). Includes `sanding_weather`
+  (zero-account Open-Meteo primary with optional MET Norway fallback); external
+  weather results never enter durable memory automatically.
 - **Operations.** Docker Compose on one VPS. Nightly backups are encrypted with
   [age](https://age-encryption.org) to a key kept offline and copied offsite
   with rclone. A restore drill decrypts the newest backup into a throwaway

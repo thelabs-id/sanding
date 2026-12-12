@@ -412,3 +412,9 @@ details.archive .list-row { color: var(--fg-2); }
 .facts.stats { margin: var(--s3) 0 var(--s2); }
 @media (max-width: 960px) { .targets { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 560px) { .targets { grid-template-columns: 1fr; } }
+
+/* Capabilities */
+.cap-section { margin-top: var(--s7); }
+.tag.approved, .tag.consumed { color: var(--check); border-color: var(--check-mark); }
+.tag.pending, .tag.approval_required { color: var(--amber-text); border-color: var(--amber-mark); }
+.tag.denied, .tag.error, .tag.expired { color: var(--refuse); border-color: var(--refuse-mark); }

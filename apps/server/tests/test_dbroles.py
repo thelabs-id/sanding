@@ -261,6 +261,11 @@ TOOLS_REFUSED = [
     "DELETE FROM reminders",
     "SELECT * FROM companion_profiles",
     "SELECT * FROM voice_trials",
+    "SELECT * FROM capability_approvals",
+    "UPDATE capability_grants SET enabled = true",
+    "DELETE FROM capability_grants",
+    "INSERT INTO capability_executions (id, owner_id, workspace_id, capability, actor, grant_level, provider, outcome, reason, duration_ms) "
+    "SELECT gen_random_uuid(), owner_id, id, 'weather.forecast', 'owner', 'L1', '', 'ok', 'ok', 0 FROM workspaces LIMIT 1",
     "CREATE TABLE intruder (id int)",
 ]
 
@@ -268,6 +273,9 @@ APP_REFUSED = [
     "UPDATE audit_events SET outcome = 'ok'",
     "DELETE FROM audit_events",
     "TRUNCATE audit_events",
+    "UPDATE capability_executions SET outcome = 'ok'",
+    "DELETE FROM capability_executions",
+    "TRUNCATE capability_executions",
     "CREATE TABLE intruder (id int)",
     "DROP TABLE memories",
     "ALTER TABLE owners ADD COLUMN x int",
@@ -297,3 +305,22 @@ def test_neither_role_is_a_superuser_or_can_create_roles():
         rows = conn.execute(text("SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolbypassrls FROM pg_roles "
                                  "WHERE rolname IN (:a, :t)"), {"a": dbroles.APP, "t": dbroles.TOOLS}).all()
     assert sorted(rows) == [(dbroles.APP, False, False, False, False), (dbroles.TOOLS, False, False, False, False)]
+
+
+def test_robot_role_sees_only_enabled_approved_capability_grants(session):
+    from sanding import capabilities
+
+    owner = with_data(session)
+    ws = services.personal_workspace(session, owner)
+    capabilities.save_grant(session, owner, ws, capabilities.WEATHER, enabled=True, grant_level="L1",
+                            allowed_providers=["open-meteo"], terms_reviewed=True, fresh_auth=True)
+    capabilities.save_grant(session, owner, ws, capabilities.REMINDER_CREATE, enabled=False, grant_level="L0",
+                            fresh_auth=True)
+    session.commit()
+    assert tools_sees("SELECT capability FROM capability_grants") == [capabilities.WEATHER]
+
+    # Disabling hides it immediately at the database level.
+    capabilities.save_grant(session, owner, ws, capabilities.WEATHER, enabled=False, grant_level="L0",
+                            fresh_auth=True)
+    session.commit()
+    assert tools_sees("SELECT capability FROM capability_grants") == []

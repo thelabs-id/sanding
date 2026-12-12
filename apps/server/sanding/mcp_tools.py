@@ -17,7 +17,7 @@ from sqlalchemy import ColumnElement, select
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session, defer
 
-from . import memory, services
+from . import capabilities, memory, services, weather
 from .config import settings
 from .db import session_scope
 from .models import Memory, Owner, Reminder, Workspace
@@ -40,7 +40,13 @@ REMEMBER_DESCRIPTION = """Save a preference that the owner has just explicitly a
 Call it only when the owner clearly asks you to remember something. Never call it for guesses, for what other people said, or for passwords, codes or account numbers.
 Pass one short sentence in the owner's own words (at most 280 characters).
 The preference is kept for the owner to confirm in the Sanding console and is not used until then. Tell the owner that."""
-DECLARED = {TOOL: frozenset(), PREFERENCES: frozenset({"topic"}), REMEMBER: frozenset({"preference"})}
+WEATHER = "sanding_weather"
+WEATHER_DESCRIPTION = """Get the current weather and 1 to 3 day forecast for the owner's configured location.
+Use when the owner asks about the weather, temperature, rain or forecast.
+Weather changes at any time: call this tool again for every request and never reuse an earlier answer.
+Pass days between 1 and 3 (defaults to 1). External weather data is informational only and is not saved to memory."""
+DECLARED = {TOOL: frozenset(), PREFERENCES: frozenset({"topic"}), REMEMBER: frozenset({"preference"}),
+            WEATHER: frozenset({"days"})}
 DECLARED_FIELDS: frozenset[str] = DECLARED[TOOL]
 
 
@@ -196,6 +202,31 @@ def reminders_for(username: str, fields: dict | list) -> dict:
                 "held_for_quiet_hours": held, "summary": summary}
 
 
+def weather_for(username: str, fields: dict, days: int = 1, fetcher: weather.Fetcher = weather.default_fetch) -> dict:
+    with session_scope() as session:
+        owner = session.scalar(select(Owner).where(Owner.username == username)) if username else None
+        if owner is None:
+            services.audit(session, actor="robot_tool", action=f"tool.{WEATHER}", outcome="denied",
+                           reason="no_owner_configured", **fields)
+            return {"available": False, "message": "Sanding has no owner configured for the robot."}
+        workspace = services.personal_workspace(session, owner)
+        result = capabilities.execute(session, owner, workspace, capabilities.WEATHER, {"days": days},
+                                      actor="robot_tool", fetcher=fetcher, audit_fields=fields)
+        if result.outcome == "denied":
+            return {"available": False,
+                    "message": "The weather capability is turned off. The owner can enable it on the Capabilities page."}
+        if result.outcome == "rejected":
+            if result.reason == "rate_limited":
+                return {"available": False, "message": "Weather requests hit the hourly limit. Try again later."}
+            return {"available": False, "message": "Pass days as a number from 1 to 3."}
+        if result.outcome != "ok":
+            return {"available": False, "message": "The approved weather service is temporarily unavailable."}
+        current = result.data["current"]
+        summary = (f"{result.data['location']}: {current['condition']}, {current['temperature_c']}°C"
+                   + (f", feels like {current['feels_like_c']}°C." if current.get("feels_like_c") is not None else "."))
+        return {"available": True, **result.data, "summary": summary}
+
+
 def serve() -> None:
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
@@ -231,6 +262,10 @@ def serve() -> None:
     @mcp.tool(name=REMEMBER, description=REMEMBER_DESCRIPTION)
     def sanding_remember(preference: str) -> dict:
         return remember_for(username, received["fields"], preference)
+
+    @mcp.tool(name=WEATHER, description=WEATHER_DESCRIPTION)
+    def sanding_weather(days: int = 1) -> dict:
+        return weather_for(username, received["fields"], days)
 
     mcp.run(transport="stdio")
 

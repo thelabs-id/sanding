@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% block title %}Capabilities{% endblock %}
+{% block content %}
+{% set tz = owner.timezone %}
+<header class="page-head">
+  <div>
+    <h1>Capabilities</h1>
+    <p class="lead">Explicit per-capability grants, workspace scope, provider allowlists and single-use approvals. Everything is off by default and checked outside the model.</p>
+  </div>
+</header>
+
+<section aria-labelledby="grants-h">
+  <div class="section-title"><h2 id="grants-h">Registered capabilities</h2><span class="count">{{ specs|length }}</span></div>
+  <div class="settings">
+  {% for spec in specs %}
+    {% set grant = grants.get(spec.name) %}
+    {% set active_providers = grant.allowed_providers if grant else spec.default_providers %}
+    {% set cfg = grant.config if grant else spec.default_config %}
+    <section class="setting" id="cap-{{ spec.name|replace('.', '-') }}">
+      <div>
+        <h2>{{ spec.title }}</h2>
+        <p class="explain">{{ spec.description }}</p>
+        <p class="meta">
+          <span class="mono">{{ spec.name }}</span> · risk: {{ spec.risk }} ·
+          {{ 'read-only' if spec.read_only else 'write' }} · max {{ spec.max_grant_level }}
+          {% if spec.mcp_tool %} · robot tool <span class="mono">{{ spec.mcp_tool }}</span>{% endif %}
+        </p>
+      </div>
+      <div class="form-stack">
+        <form method="post" action="/capabilities/{{ spec.name }}/grant" class="form-stack">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <label class="check switch-row">
+            <span>Enable {{ spec.title }}
+              <span class="hint">Scope: {{ workspace.kind }}. Turning off withdraws the approval immediately.</span>
+            </span>
+            <input type="checkbox" class="switch" name="enabled" {% if grant and grant.enabled %}checked{% endif %}>
+          </label>
+
+          <div class="form-row">
+            <label>Grant level
+              <select name="grant_level">
+                {% for lvl in levels %}
+                  {% if level_rank[lvl] <= level_rank[spec.max_grant_level] %}
+                  <option value="{{ lvl }}" {% if (grant and grant.grant_level == lvl) or (not grant and lvl == spec.min_execute_level) %}selected{% endif %}>{{ level_labels[lvl] }}</option>
+                  {% endif %}
+                {% endfor %}
+              </select>
+            </label>
+            <label>Max calls / hour
+              <input type="number" name="max_calls_per_hour" min="1" max="1000" required value="{{ grant.max_calls_per_hour if grant else spec.default_max_calls_per_hour }}">
+            </label>
+          </div>
+
+          {% if spec.available_providers %}
+          <fieldset class="fieldset">
+            <legend>Allowed providers (order = fallback priority)</legend>
+            {% for p in spec.available_providers %}
+            <label class="check">
+              <input type="checkbox" name="providers" value="{{ p }}" {% if p in active_providers %}checked{% endif %}>
+              <span><span class="mono">{{ p }}</span>{% if p == 'open-meteo' %} — primary zero-account forecast{% elif p == 'met-no' %} — fallback zero-account forecast (MET Norway){% endif %}</span>
+            </label>
+            {% endfor %}
+          </fieldset>
+          {% endif %}
+
+          {% if spec.name == 'weather.forecast' %}
+          <div class="form-row">
+            <label>Location name
+              <input name="location" maxlength="80" required value="{{ cfg.get('location', 'Jakarta') }}">
+            </label>
+            <label>Latitude
+              <input name="latitude" type="number" step="0.0001" min="-90" max="90" required value="{{ cfg.get('latitude', -6.2088) }}">
+            </label>
+            <label>Longitude
+              <input name="longitude" type="number" step="0.0001" min="-180" max="180" required value="{{ cfg.get('longitude', 106.8456) }}">
+            </label>
+          </div>
+          {% endif %}
+
+          {% if grant and grant.approved_at %}
+          <p class="callout approved">Approved {{ phrase(grant.approved_at, tz) }} ({{ grant.grant_level }}). Turning off clears this approval.</p>
+          {% elif spec.requires_external_terms %}
+          <div class="callout">
+            <p>Enabling this capability sends your configured coordinates to the selected public weather provider(s) and lets the robot share the forecast when asked. No external account or login is required.</p>
+            <label class="check"><input type="checkbox" name="terms_reviewed">
+              <span>I approve sharing my configured location with the selected weather provider(s).</span></label>
+          </div>
+          {% endif %}
+
+          <div class="actions">
+            <button>Save grant</button>
+          </div>
+        </form>
+
+        {% if spec.name == 'weather.forecast' and grant and grant.enabled %}
+        <form method="post" action="/capabilities/weather.forecast/test" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="quiet small">Test weather now</button>
+        </form>
+        {% endif %}
+      </div>
+    </section>
+  {% endfor %}
+  </div>
+</section>
+
+<section aria-labelledby="approvals-h" id="approvals" class="cap-section">
+  <div class="section-title"><h2 id="approvals-h">Bound approvals</h2><span class="count">{{ approvals|length }}</span></div>
+  <p class="meta">Each approval binds exact arguments, workspace, expiry and a single-use nonce (CAP-03). Modified or replayed approvals are rejected.</p>
+  {% if approvals %}
+  <table class="ledger">
+    <thead><tr><th>Created</th><th>Capability</th><th>Arguments</th><th>Hash</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead>
+    <tbody>
+    {% for a in approvals %}
+    <tr>
+      <td class="time mono">{{ when(a.created_at, tz) }}</td>
+      <td class="mono">{{ a.capability }}</td>
+      <td class="detail">{% for k, v in a.arguments.items() %}{{ k }}={{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</td>
+      <td class="mono">{{ a.action_hash[:12] }}</td>
+      <td><span class="tag {{ a.status }}">{{ a.status }}</span></td>
+      <td class="time mono">{{ when(a.expires_at, tz) }}</td>
+      <td>
+        {% if a.status == 'pending' %}
+        <form method="post" action="/capabilities/approvals/{{ a.id }}/decide" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="decision" value="approve">
+          <button class="small">Approve</button>
+        </form>
+        <form method="post" action="/capabilities/approvals/{{ a.id }}/decide" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="decision" value="deny">
+          <button class="danger small">Deny</button>
+        </form>
+        {% elif a.status == 'approved' %}
+        <form method="post" action="/capabilities/approvals/{{ a.id }}/execute" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="small">Execute once</button>
+        </form>
+        {% else %}
+        <span class="muted">—</span>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty">No approval requests yet.</p>
+  {% endif %}
+</section>
+
+<section aria-labelledby="executions-h" class="cap-section">
+  <div class="section-title"><h2 id="executions-h">Recent executions</h2><span class="count">{{ executions|length }}</span></div>
+  {% if executions %}
+  <table class="ledger">
+    <thead><tr><th>Time</th><th>Capability</th><th>Actor</th><th>Level</th><th>Provider</th><th>Outcome</th><th>Detail</th></tr></thead>
+    <tbody>
+    {% for ex in executions %}
+    <tr>
+      <td class="time mono">{{ when(ex.created_at, tz) }}</td>
+      <td class="mono">{{ ex.capability }}</td>
+      <td>{{ ex.actor|replace('_', ' ') }}</td>
+      <td class="mono">{{ ex.grant_level }}</td>
+      <td class="mono">{{ ex.provider or '—' }}</td>
+      <td><span class="tag {{ ex.outcome }}">{{ ex.outcome }}</span></td>
+      <td class="detail">{{ ex.reason }}{% if ex.duration_ms %} · {{ ex.duration_ms }}ms{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty">No capability executions recorded yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -194,7 +194,41 @@ REVOKE_V1 = (
         END $$""",
 )
 
-CURRENT = GRANTS_V1
+_RLS_TABLES_V2 = ("capability_grants", "capability_executions")
+
+GRANTS_V2 = (
+    # Append-only capability execution log for the application; no robot access to approvals or grant writes.
+    f"GRANT SELECT, INSERT, UPDATE, DELETE ON capability_grants, capability_approvals TO {APP}",
+    f"GRANT SELECT, INSERT ON capability_executions TO {APP}",
+    f"REVOKE UPDATE, DELETE, TRUNCATE ON capability_executions FROM {APP}",
+    f"GRANT SELECT ON capability_grants TO {TOOLS}",
+    f"GRANT INSERT ON capability_executions TO {TOOLS}",
+    f"GRANT SELECT (id, owner_id, workspace_id, capability, actor, outcome, created_at) ON capability_executions TO {TOOLS}",
+    *(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY" for t in _RLS_TABLES_V2),
+    *(s for t in _RLS_TABLES_V2 for s in _policy("app_all", t, f"TO {APP} USING (true) WITH CHECK (true)")),
+    *_policy("robot_capability_grants", "capability_grants",
+             f"FOR SELECT TO {TOOLS} USING (enabled AND approved_at IS NOT NULL AND grant_level <> 'L0')"),
+    *_policy("robot_capability_exec_read", "capability_executions",
+             f"FOR SELECT TO {TOOLS} USING (actor = 'robot_tool')"),
+    *_policy("robot_capability_exec_add", "capability_executions",
+             f"FOR INSERT TO {TOOLS} WITH CHECK (actor = 'robot_tool')"),
+)
+
+REVOKE_V2 = (
+    *(f"DROP POLICY IF EXISTS {p} ON {t}" for t in _RLS_TABLES_V2
+      for p in ("app_all", "robot_capability_grants", "robot_capability_exec_read", "robot_capability_exec_add")),
+    *(f"ALTER TABLE {t} DISABLE ROW LEVEL SECURITY" for t in _RLS_TABLES_V2),
+    f"""DO $$ BEGIN
+          IF EXISTS (SELECT FROM pg_roles WHERE rolname = '{TOOLS}') THEN
+            REVOKE ALL ON capability_grants, capability_executions FROM {TOOLS};
+          END IF;
+          IF EXISTS (SELECT FROM pg_roles WHERE rolname = '{APP}') THEN
+            REVOKE ALL ON capability_grants, capability_approvals, capability_executions FROM {APP};
+          END IF;
+        END $$""",
+)
+
+CURRENT = GRANTS_V1 + GRANTS_V2
 
 
 def apply(conn: Connection, statements: tuple[str, ...] = CURRENT) -> None:
