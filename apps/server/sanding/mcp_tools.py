@@ -210,21 +210,24 @@ def weather_for(username: str, fields: dict, days: int = 1, fetcher: weather.Fet
                            reason="no_owner_configured", **fields)
             return {"available": False, "message": "Sanding has no owner configured for the robot."}
         workspace = services.personal_workspace(session, owner)
-        result = capabilities.execute(session, owner, workspace, capabilities.WEATHER, {"days": days},
-                                      actor="robot_tool", fetcher=fetcher, audit_fields=fields)
-        if result.outcome == "denied":
-            return {"available": False,
-                    "message": "The weather capability is turned off. The owner can enable it on the Capabilities page."}
-        if result.outcome == "rejected":
-            if result.reason == "rate_limited":
-                return {"available": False, "message": "Weather requests hit the hourly limit. Try again later."}
-            return {"available": False, "message": "Pass days as a number from 1 to 3."}
-        if result.outcome != "ok":
-            return {"available": False, "message": "The approved weather service is temporarily unavailable."}
-        current = result.data["current"]
-        summary = (f"{result.data['location']}: {current['condition']}, {current['temperature_c']}°C"
-                   + (f", feels like {current['feels_like_c']}°C." if current.get("feels_like_c") is not None else "."))
-        return {"available": True, **result.data, "summary": summary}
+        owner_id, workspace_id = owner.id, workspace.id
+
+    result = capabilities.run_weather(
+        owner_id, workspace_id, {"days": days}, actor="robot_tool", fetcher=fetcher, audit_fields=fields,
+    )
+    if result.outcome == "denied":
+        return {"available": False,
+                "message": "The weather capability is turned off. The owner can enable it on the Capabilities page."}
+    if result.reason == "rate_limited":
+        return {"available": False, "message": "Weather requests hit the hourly limit. Try again later."}
+    if result.outcome == "rejected":
+        return {"available": False, "message": "Pass days as a number from 1 to 3."}
+    if result.outcome != "ok":
+        return {"available": False, "message": "The approved weather service is temporarily unavailable."}
+    current = result.data["current"]
+    summary = (f"{result.data['location']}: {current['condition']}, {current['temperature_c']}°C"
+               + (f", feels like {current['feels_like_c']}°C." if current.get("feels_like_c") is not None else "."))
+    return {"available": True, **result.data, "summary": summary}
 
 
 def serve() -> None:

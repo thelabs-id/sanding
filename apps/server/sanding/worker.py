@@ -13,7 +13,7 @@ import urllib.request
 
 from sqlalchemy.dialects.postgresql import insert
 
-from . import logsafe, measures, memory
+from . import capabilities, logsafe, measures, memory
 from .config import settings
 from .db import session_scope
 from .models import Heartbeat
@@ -68,6 +68,12 @@ def tick() -> tuple[int, int]:
                     break
     except Exception:
         log.exception("could not file robot suggestions")
+    # Reconcile orphaned in-flight capability reservations after their deadline passes.
+    try:
+        with session_scope() as session:
+            capabilities.sweep_stale_executions(session)
+    except Exception:
+        log.exception("could not sweep stale capability executions")
     # Runtime evidence in its own transaction: a measurement problem never rolls back scheduling.
     try:
         with session_scope() as session:

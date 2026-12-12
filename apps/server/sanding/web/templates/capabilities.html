@@ -79,9 +79,10 @@
 
           {% if grant and grant.approved_at %}
           <p class="callout approved">Approved {{ phrase(grant.approved_at, tz) }} ({{ grant.grant_level }}). Turning off clears this approval.</p>
-          {% elif spec.requires_external_terms %}
+          {% endif %}
+          {% if spec.requires_external_terms %}
           <div class="callout">
-            <p>Enabling this capability sends your configured coordinates to the selected public weather provider(s) and lets the robot share the forecast when asked. No external account or login is required.</p>
+            <p>{% if grant and grant.approved_at %}Adding a new external weather provider also requires confirming terms and a recent sign-in.{% else %}Enabling this capability sends your configured coordinates to the selected public weather provider(s) and lets the robot share the forecast when asked. No external account or login is required.{% endif %}</p>
             <label class="check"><input type="checkbox" name="terms_reviewed">
               <span>I approve sharing my configured location with the selected weather provider(s).</span></label>
           </div>
@@ -96,6 +97,25 @@
         <form method="post" action="/capabilities/weather.forecast/test" class="inline">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <button class="quiet small">Test weather now</button>
+        </form>
+        {% endif %}
+
+        {% if spec.name == 'reminders.create' and grant and grant.enabled and grant.grant_level in ('L2', 'L3', 'L4') %}
+        <form method="post" action="/capabilities/reminders.create/request" class="form-stack">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <p class="meta">Propose or run a reminder through this capability ({{ grant.grant_level }}).</p>
+          <div class="form-row">
+            <label>Title <input name="title" maxlength="200" required placeholder="Prepare briefing"></label>
+            <label>Due ({{ zone(tz) }}) <input type="datetime-local" name="due_local" required></label>
+            <label>Repeats
+              <select name="recurrence">
+                {% for code, label_text in RECURRENCE_TEXT.items() %}
+                <option value="{{ code }}">{{ label_text }}</option>
+                {% endfor %}
+              </select>
+            </label>
+          </div>
+          <div class="actions"><button class="quiet small">{% if grant.grant_level == 'L4' %}Create via L4{% else %}Request approval{% endif %}</button></div>
         </form>
         {% endif %}
       </div>
@@ -120,18 +140,24 @@
       <td><span class="tag {{ a.status }}">{{ a.status }}</span></td>
       <td class="time mono">{{ when(a.expires_at, tz) }}</td>
       <td>
+        {% set cap_grant = grants.get(a.capability) %}
+        {% set can_exec = cap_grant and cap_grant.enabled and cap_grant.grant_level in ('L3', 'L4', 'L5') %}
         {% if a.status == 'pending' %}
-        <form method="post" action="/capabilities/approvals/{{ a.id }}/decide" class="inline">
-          <input type="hidden" name="csrf" value="{{ csrf }}">
-          <input type="hidden" name="decision" value="approve">
-          <button class="small">Approve</button>
-        </form>
-        <form method="post" action="/capabilities/approvals/{{ a.id }}/decide" class="inline">
-          <input type="hidden" name="csrf" value="{{ csrf }}">
-          <input type="hidden" name="decision" value="deny">
-          <button class="danger small">Deny</button>
-        </form>
-        {% elif a.status == 'approved' %}
+          {% if can_exec %}
+          <form method="post" action="/capabilities/approvals/{{ a.id }}/decide" class="inline">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="decision" value="approve">
+            <button class="small">Approve</button>
+          </form>
+          {% else %}
+          <span class="meta">L2 recommendation only · </span>
+          {% endif %}
+          <form method="post" action="/capabilities/approvals/{{ a.id }}/decide" class="inline">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="decision" value="deny">
+            <button class="danger small">Deny</button>
+          </form>
+        {% elif a.status == 'approved' and can_exec %}
         <form method="post" action="/capabilities/approvals/{{ a.id }}/execute" class="inline">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <button class="small">Execute once</button>

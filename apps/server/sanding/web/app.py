@@ -674,6 +674,15 @@ def _fresh_auth(request: Request) -> bool:
     return (time.time() - float(request.session.get("auth_at", 0))) <= GRANT_FRESH_SECONDS
 
 
+def _verify_session_locked(request: Request, session: Session, owner: Owner) -> None:
+    """Serialize with sign-out everywhere in strict lock order (owners first) and re-check epoch."""
+    services.lock_owner(session, owner)
+    session.refresh(owner)
+    if request.session.get("epoch") != owner.session_epoch:
+        request.session.clear()
+        raise LoginRequired()
+
+
 @app.get("/capabilities", response_class=HTMLResponse)
 def capabilities_page(request: Request, owner=Depends(current_owner), session=Depends(db)):
     workspace = services.personal_workspace(session, owner)
@@ -689,36 +698,29 @@ def capabilities_page(request: Request, owner=Depends(current_owner), session=De
 
 
 @app.post("/capabilities/{capability}/grant")
-async def capability_grant_save(request: Request, capability: str, owner=Depends(current_owner), session=Depends(db)):
-    form = await request.form()
-    check_csrf(request, str(form.get("csrf", "")))
+def capability_grant_save(
+    request: Request, capability: str, enabled: str = Form(""), grant_level: str = Form("L0"),
+    providers: list[str] = Form([]), max_calls_per_hour: str = Form(""), location: str = Form(""),
+    latitude: str = Form(""), longitude: str = Form(""), terms_reviewed: str = Form(""), csrf: str = Form(""),
+    owner=Depends(current_owner), session=Depends(db),
+):
+    check_csrf(request, csrf)
     spec = capabilities.get_spec(capability)
     if spec is None:
         raise HTTPException(404, "Capability not found.")
     workspace = services.personal_workspace(session, owner)
-    services.lock_owner(session, owner)
-    session.refresh(owner)
-    if request.session.get("epoch") != owner.session_epoch:
-        request.session.clear()
-        raise LoginRequired()
-    enabled = str(form.get("enabled", "")) == "on"
-    grant_level = str(form.get("grant_level", "L0")).strip()
-    providers = [str(p) for p in form.getlist("providers")]
-    max_calls_raw = str(form.get("max_calls_per_hour", str(spec.default_max_calls_per_hour))).strip()
+    _verify_session_locked(request, session, owner)
+    is_enabled = enabled == "on"
     config: dict[str, object] = {}
     if capability == capabilities.WEATHER:
-        config = {
-            "location": str(form.get("location", "")),
-            "latitude": str(form.get("latitude", "")),
-            "longitude": str(form.get("longitude", "")),
-        }
+        config = {"location": location, "latitude": latitude, "longitude": longitude}
     try:
-        max_calls = int(max_calls_raw)
+        max_calls = int(max_calls_per_hour.strip() or spec.default_max_calls_per_hour) if is_enabled else None
         capabilities.save_grant(
             session, owner, workspace, capability,
-            enabled=enabled, grant_level=grant_level, allowed_providers=providers,
+            enabled=is_enabled, grant_level=grant_level.strip(), allowed_providers=providers,
             config=config, max_calls_per_hour=max_calls,
-            terms_reviewed=str(form.get("terms_reviewed", "")) == "on",
+            terms_reviewed=terms_reviewed == "on",
             fresh_auth=_fresh_auth(request),
         )
     except (ValueError, capabilities.PolicyError) as error:
@@ -732,8 +734,16 @@ async def capability_grant_save(request: Request, capability: str, owner=Depends
 @app.post("/capabilities/weather.forecast/test")
 def capability_weather_test(request: Request, csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db)):
     check_csrf(request, csrf)
-    workspace = services.personal_workspace(session, owner)
-    result = capabilities.execute(session, owner, workspace, capabilities.WEATHER, {"days": 1}, actor="owner")
+    owner_id = owner.id
+    workspace_id = services.personal_workspace(session, owner).id
+    expected_epoch = int(request.session.get("epoch", -1))
+    # End the route's read transaction before run_weather opens its own short reserve/finish transactions.
+    session.commit()
+    result = capabilities.run_weather(
+        owner_id, workspace_id, {"days": 1}, actor="owner",
+        pre_admit=lambda s, o: _verify_session_locked(request, s, o),
+        expected_session_epoch=expected_epoch,
+    )
     if result.outcome == "ok":
         cur = result.data["current"]
         flash(request, f"Weather ({result.provider}): {result.data['location']} — {cur['condition']}, "
@@ -743,6 +753,35 @@ def capability_weather_test(request: Request, csrf: str = Form(""), owner=Depend
     return back("/capabilities")
 
 
+@app.post("/capabilities/reminders.create/request")
+def capability_reminder_request(
+    request: Request, title: str = Form(""), due_local: str = Form(""), recurrence: str = Form("none"),
+    notes: str = Form(""), csrf: str = Form(""), owner=Depends(current_owner), session=Depends(db),
+):
+    check_csrf(request, csrf)
+    workspace = services.personal_workspace(session, owner)
+    _verify_session_locked(request, session, owner)
+    try:
+        due_utc = services.parse_local(due_local.strip(), owner.timezone)
+    except ValueError as error:
+        flash(request, f"Reminder request rejected: {error}", "error")
+        return back("/capabilities#cap-reminders-create")
+    due_iso = due_utc.isoformat(timespec="seconds").replace("+00:00", "Z")
+    result = capabilities.execute(
+        session, owner, workspace, capabilities.REMINDER_CREATE,
+        {"title": title, "due_at": due_iso, "recurrence": recurrence, "notes": notes},
+        actor="owner",
+    )
+    if result.outcome == "ok":
+        flash(request, f"Reminder created under preauthorized grant: {result.data['title']}.")
+    elif result.outcome == "approval_required":
+        flash(request, "Created a bound approval request below. Review and approve it before execution.")
+        return back("/capabilities#approvals")
+    else:
+        flash(request, f"Reminder request {result.outcome}: {result.reason.replace('_', ' ')}.", "error")
+    return back("/capabilities#cap-reminders-create")
+
+
 @app.post("/capabilities/approvals/{approval_id}/decide")
 def capability_approval_decide(request: Request, approval_id: str, decision: str = Form(""), csrf: str = Form(""),
                                owner=Depends(current_owner), session=Depends(db)):
@@ -750,19 +789,16 @@ def capability_approval_decide(request: Request, approval_id: str, decision: str
     if decision not in ("approve", "deny"):
         flash(request, "Unknown approval decision.", "error")
         return back("/capabilities#approvals")
-    workspace = services.personal_workspace(session, owner)
-    services.lock_owner(session, owner)
-    session.refresh(owner)
-    if request.session.get("epoch") != owner.session_epoch:
-        request.session.clear()
-        raise LoginRequired()
     try:
         aid = uuid.UUID(approval_id)
+    except ValueError:
+        raise HTTPException(404, "Approval request not found.") from None
+    workspace = services.personal_workspace(session, owner)
+    _verify_session_locked(request, session, owner)
+    try:
         approval = capabilities.decide_approval(
             session, owner, workspace, aid, approve=decision == "approve", fresh_auth=_fresh_auth(request),
         )
-    except ValueError:
-        raise HTTPException(404, "Approval request not found.") from None
     except services.NotFound:
         raise HTTPException(404, "Approval request not found.") from None
     except capabilities.PolicyError as error:
@@ -776,11 +812,12 @@ def capability_approval_decide(request: Request, approval_id: str, decision: str
 def capability_approval_execute(request: Request, approval_id: str, csrf: str = Form(""),
                                 owner=Depends(current_owner), session=Depends(db)):
     check_csrf(request, csrf)
-    workspace = services.personal_workspace(session, owner)
     try:
         aid = uuid.UUID(approval_id)
     except ValueError:
         raise HTTPException(404, "Approval request not found.") from None
+    workspace = services.personal_workspace(session, owner)
+    _verify_session_locked(request, session, owner)
     from ..models import CapabilityApproval
 
     approval = session.scalar(select(CapabilityApproval).where(
@@ -789,6 +826,9 @@ def capability_approval_execute(request: Request, approval_id: str, csrf: str = 
     ))
     if approval is None:
         raise HTTPException(404, "Approval request not found.")
+    if approval.status != "approved":
+        flash(request, f"Approval cannot be executed because it is {approval.status}.", "error")
+        return back("/capabilities#approvals")
     result = capabilities.execute(
         session, owner, workspace, approval.capability, dict(approval.arguments),
         actor="owner", approval_id=approval.id, approval_nonce=approval.nonce,

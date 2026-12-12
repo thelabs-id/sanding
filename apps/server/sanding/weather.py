@@ -5,24 +5,33 @@ Uses public HTTPS weather APIs that require no external account, login or API ke
 - met-no:     https://api.met.no/weatherapi/locationforecast/2.0/compact
 
 External responses are untrusted input: redirects are refused, body size and timeouts are bounded,
-every field is validated and range-checked, and only providers allowlisted on the owner's grant are
-ever contacted.
+every container and field is validated and range-checked (rejecting NaN/Infinity and overflow), and
+only providers allowlisted on the owner's grant are ever contacted.
 """
 
+import contextlib
+import http.client
 import json
-import urllib.error
+import math
+import socket
+import ssl
+import threading
+import time
 import urllib.parse
-import urllib.request
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 MAX_BODY_BYTES = 262_144  # 256 KiB cap on external JSON payloads
+READ_CHUNK_BYTES = 8192
+MAX_IN_FLIGHT_FETCHES = 8  # bounds background worker threads if DNS stalls repeatedly
 USER_AGENT = "sanding/0.2 (+https://thelabs.id)"
 PROVIDERS = ("open-meteo", "met-no")
+_TLS_CONTEXT = ssl.create_default_context()
+_FETCH_SLOTS = threading.BoundedSemaphore(MAX_IN_FLIGHT_FETCHES)
 
 # WMO Weather interpretation codes (Open-Meteo).
 WMO_CODES: dict[int, str] = {
@@ -134,40 +143,171 @@ class WeatherReport:
         }
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse 3xx redirects so pinned HTTPS provider hostnames cannot redirect elsewhere."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise ProviderError("redirect_refused")
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect())
 Fetcher = Callable[[str, float, dict[str, str]], bytes]
+DispatchGuard = Callable[[float], contextlib.AbstractContextManager[bool]]
 
 
-def default_fetch(url: str, timeout: float, headers: dict[str, str]) -> bytes:
+def _response_socket(conn: http.client.HTTPConnection,
+                     response: http.client.HTTPResponse | None) -> socket.socket | None:
+    """Return the active socket even when HTTPResponse detached it on Connection: close."""
+    if response is not None:
+        raw = getattr(getattr(response, "fp", None), "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if isinstance(sock, socket.socket):
+            return sock
+    return conn.sock if isinstance(conn.sock, socket.socket) else None
+
+
+def _fetch_with_deadline(conn: http.client.HTTPConnection, target: str, headers: dict[str, str],
+                         timeout: float, dispatch_guard: DispatchGuard | None = None) -> bytes:
+    """Execute one HTTP GET with an enforceable wall-clock deadline across DNS, connect, auth, headers and body.
+
+    Runs blocking I/O in a bounded daemon worker joined for `timeout`. Connects explicitly, then
+    optionally enters `dispatch_guard(remaining)` strictly around `conn.request(...)` so final
+    authorization and coordinate transmission are serialized with grant revocation and sign-out
+    while keeping DNS, TLS handshake and response reads outside database locks.
+    """
+    if timeout <= 0:
+        raise ProviderError("deadline_exceeded")
+    deadline = time.monotonic() + timeout
+    if not _FETCH_SLOTS.acquire(timeout=min(timeout, 0.25)):
+        raise ProviderError("too_many_in_flight")
+    remaining_after_slot = deadline - time.monotonic()
+    if remaining_after_slot <= 0:
+        _FETCH_SLOTS.release()
+        raise ProviderError("deadline_exceeded")
+    aborted = threading.Event()
+    state_lock = threading.Lock()
+    active_response: list[http.client.HTTPResponse | None] = [None]
+    result_box: list[bytes] = []
+    error_box: list[ProviderError] = []
+
+    def close_active_sockets() -> None:
+        with state_lock:
+            resp = active_response[0]
+        seen: set[int] = set()
+        for sock in (conn.sock, _response_socket(conn, resp)):
+            if sock is not None and id(sock) not in seen:
+                seen.add(id(sock))
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    sock.close()
+
+    def worker() -> None:
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            if aborted.is_set() or time.monotonic() >= deadline:
+                raise ProviderError("deadline_exceeded")
+            # Resolve DNS and complete TCP/TLS handshake OUTSIDE any database lock.
+            conn.connect()
+            remaining = deadline - time.monotonic()
+            if aborted.is_set() or remaining <= 0:
+                raise ProviderError("deadline_exceeded")
+            req_headers = {"User-Agent": USER_AGENT, "Accept": "application/json", **headers}
+            if dispatch_guard is not None:
+                with dispatch_guard(remaining) as allowed:
+                    if not allowed:
+                        raise ProviderError("revoked_in_flight")
+                    remaining = deadline - time.monotonic()
+                    if aborted.is_set() or remaining <= 0:
+                        raise ProviderError("deadline_exceeded")
+                    if conn.sock is not None:
+                        conn.sock.settimeout(min(remaining, 0.5))
+                    conn.request("GET", target, headers=req_headers)
+            else:
+                if conn.sock is not None:
+                    conn.sock.settimeout(remaining)
+                conn.request("GET", target, headers=req_headers)
+            # Database lock (if any) is already released before waiting on remote server response.
+            remaining = deadline - time.monotonic()
+            if aborted.is_set() or remaining <= 0:
+                raise ProviderError("deadline_exceeded")
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+            response = conn.getresponse()
+            with state_lock:
+                active_response[0] = response
+            if aborted.is_set() or time.monotonic() >= deadline:
+                raise ProviderError("deadline_exceeded")
+            # http.client never follows 3xx redirects; any non-200 status (including 3xx) is refused.
+            if response.status != 200:
+                raise ProviderError("redirect_refused" if 300 <= response.status < 400 else "http_status")
+            while True:
+                remaining = deadline - time.monotonic()
+                if aborted.is_set() or remaining <= 0:
+                    raise ProviderError("deadline_exceeded")
+                sock = _response_socket(conn, response)
+                if sock is not None:
+                    sock.settimeout(remaining)
+                chunk = response.read1(READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BODY_BYTES:
+                    raise ProviderError("response_too_large")
+                chunks.append(bytes(chunk))
+            if aborted.is_set() or time.monotonic() >= deadline:
+                raise ProviderError("deadline_exceeded")
+            result_box.append(b"".join(chunks))
+        except ProviderError as error:
+            error_box.append(error)
+        except (http.client.HTTPException, TimeoutError, OSError) as error:
+            if aborted.is_set() or isinstance(error, TimeoutError) or time.monotonic() >= deadline:
+                error_box.append(ProviderError("deadline_exceeded"))
+            else:
+                error_box.append(ProviderError(type(error).__name__))
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+            _FETCH_SLOTS.release()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(timeout=remaining_after_slot)
+    if thread.is_alive():
+        aborted.set()
+        close_active_sockets()
+        thread.join(timeout=0.05)
+        raise ProviderError("deadline_exceeded")
+    if error_box:
+        raise error_box[0]
+    if not result_box:
+        raise ProviderError("deadline_exceeded")
+    return result_box[0]
+
+
+def _default_fetch_guarded(url: str, timeout: float, headers: dict[str, str],
+                           dispatch_guard: DispatchGuard | None = None) -> bytes:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.hostname not in ("api.open-meteo.com", "api.met.no"):
         raise ProviderError("host_not_allowed")
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", **headers})
+    if timeout <= 0:
+        raise ProviderError("deadline_exceeded")
+    target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout, context=_TLS_CONTEXT)
+    return _fetch_with_deadline(conn, target, headers, timeout, dispatch_guard=dispatch_guard)
+
+
+def default_fetch(url: str, timeout: float, headers: dict[str, str]) -> bytes:
+    return _default_fetch_guarded(url, timeout, headers)
+
+
+def _finite_float(value: Any, error_code: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ProviderError(error_code)
     try:
-        with _OPENER.open(request, timeout=timeout) as response:
-            if getattr(response, "status", 200) != 200:
-                raise ProviderError("http_status")
-            body = response.read(MAX_BODY_BYTES + 1)
-    except ProviderError:
-        raise
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise ProviderError(type(error).__name__) from error
-    if len(body) > MAX_BODY_BYTES:
-        raise ProviderError("response_too_large")
-    return bytes(body)
+        num = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ProviderError(error_code) from error
+    if not math.isfinite(num):
+        raise ProviderError(error_code)
+    return num
 
 
 def _temp(value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ProviderError("invalid_temperature")
-    num = round(float(value), 1)
+    num = round(_finite_float(value, "invalid_temperature"), 1)
     if not -100.0 <= num <= 70.0:
         raise ProviderError("temperature_out_of_range")
     return num
@@ -176,9 +316,7 @@ def _temp(value: Any) -> float:
 def _pct(value: Any) -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ProviderError("invalid_percentage")
-    num = round(float(value))
+    num = round(_finite_float(value, "invalid_percentage"))
     if not 0 <= num <= 100:
         raise ProviderError("percentage_out_of_range")
     return num
@@ -187,22 +325,33 @@ def _pct(value: Any) -> int | None:
 def _wind(value: Any) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ProviderError("invalid_wind")
-    num = round(float(value), 1)
+    num = round(_finite_float(value, "invalid_wind"), 1)
     if not 0.0 <= num <= 400.0:
         raise ProviderError("wind_out_of_range")
     return num
 
 
+def _reject_constant(_token: str) -> Any:
+    raise ProviderError("non_finite_json")
+
+
 def _parse_json(body: bytes) -> dict[str, Any]:
     try:
-        data = json.loads(body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as error:
+        data = json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
+    except ProviderError:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError) as error:
         raise ProviderError("invalid_json") from error
     if not isinstance(data, dict):
         raise ProviderError("invalid_json_root")
     return data
+
+
+def _dict_get(obj: Any, key: str) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        return {}
+    value = obj.get(key)
+    return value if isinstance(value, dict) else {}
 
 
 def _fetch_open_meteo(location: str, latitude: float, longitude: float, timezone_name: str, days: int,
@@ -223,22 +372,32 @@ def _fetch_open_meteo(location: str, latitude: float, longitude: float, timezone
     code = current.get("weather_code")
     if isinstance(code, bool) or not isinstance(code, int):
         raise ProviderError("invalid_weather_code")
-    dates = daily.get("time") or []
-    highs = daily.get("temperature_2m_max") or []
-    lows = daily.get("temperature_2m_min") or []
-    codes = daily.get("weather_code") or []
-    rains = daily.get("precipitation_probability_max") or [None] * len(dates)
-    if not (isinstance(dates, list) and len(dates) == len(highs) == len(lows) == len(codes) and dates):
+    dates = daily.get("time")
+    highs = daily.get("temperature_2m_max")
+    lows = daily.get("temperature_2m_min")
+    codes = daily.get("weather_code")
+    rains_raw = daily.get("precipitation_probability_max")
+    if not (isinstance(dates, list) and isinstance(highs, list) and isinstance(lows, list)
+            and isinstance(codes, list) and dates and len(dates) == len(highs) == len(lows) == len(codes)):
         raise ProviderError("invalid_daily_arrays")
+    if rains_raw is not None and not isinstance(rains_raw, list):
+        raise ProviderError("invalid_rain_array")
+    rains = rains_raw if isinstance(rains_raw, list) else [None] * len(dates)
     forecast: list[DayForecast] = []
     for i in range(min(days, len(dates))):
-        d_str = str(dates[i])[:10]
+        d_raw = dates[i]
+        if not isinstance(d_raw, str) or len(d_raw) != 10:
+            raise ProviderError("invalid_daily_date")
+        try:
+            d_iso = date.fromisoformat(d_raw).isoformat()
+        except ValueError as error:
+            raise ProviderError("invalid_daily_date") from error
         d_code = codes[i]
         if isinstance(d_code, bool) or not isinstance(d_code, int):
             raise ProviderError("invalid_daily_code")
         rain = rains[i] if i < len(rains) else None
         forecast.append(DayForecast(
-            date=d_str,
+            date=d_iso,
             condition=WMO_CODES.get(d_code, "Unknown"),
             temp_min_c=_temp(lows[i]),
             temp_max_c=_temp(highs[i]),
@@ -259,13 +418,13 @@ def _fetch_open_meteo(location: str, latitude: float, longitude: float, timezone
 
 
 def _met_condition(entry: dict[str, Any]) -> str:
-    data = entry.get("data") or {}
+    data = _dict_get(entry, "data")
     for bucket in ("next_1_hours", "next_6_hours", "next_12_hours"):
-        summary = (data.get(bucket) or {}).get("summary") or {}
+        summary = _dict_get(_dict_get(data, bucket), "summary")
         code = summary.get("symbol_code")
         if isinstance(code, str) and code:
             base = code.split("_", 1)[0]
-            return MET_SYMBOLS.get(base, base.replace("_", " ").capitalize())
+            return MET_SYMBOLS.get(base, "Unknown")
     return "Unknown"
 
 
@@ -273,19 +432,22 @@ def _fetch_met_no(location: str, latitude: float, longitude: float, timezone_nam
                   timeout: float, fetcher: Fetcher) -> WeatherReport:
     params = urllib.parse.urlencode({"lat": f"{latitude:.4f}", "lon": f"{longitude:.4f}"})
     data = _parse_json(fetcher(f"https://api.met.no/weatherapi/locationforecast/2.0/compact?{params}", timeout, {}))
-    series = (data.get("properties") or {}).get("timeseries")
+    props = data.get("properties")
+    if not isinstance(props, dict):
+        raise ProviderError("missing_properties")
+    series = props.get("timeseries")
     if not isinstance(series, list) or not series or not isinstance(series[0], dict):
         raise ProviderError("missing_timeseries")
     first = series[0]
-    details = ((first.get("data") or {}).get("instant") or {}).get("details")
-    if not isinstance(details, dict):
+    details = _dict_get(_dict_get(_dict_get(first, "data"), "instant"), "details")
+    if not details:
         raise ProviderError("missing_instant")
     tz = ZoneInfo(timezone_name)
     by_day: dict[str, list[tuple[float, str]]] = defaultdict(list)
     for entry in series[:96]:
         if not isinstance(entry, dict) or not isinstance(entry.get("time"), str):
             continue
-        inst = ((entry.get("data") or {}).get("instant") or {}).get("details") or {}
+        inst = _dict_get(_dict_get(_dict_get(entry, "data"), "instant"), "details")
         if "air_temperature" not in inst:
             continue
         try:
@@ -306,7 +468,7 @@ def _fetch_met_no(location: str, latitude: float, longitude: float, timezone_nam
             rain_chance_pct=None,
         ))
     wind_ms = details.get("wind_speed")
-    wind_kmh = _wind(float(wind_ms) * 3.6) if isinstance(wind_ms, (int, float)) and not isinstance(wind_ms, bool) else None
+    wind_kmh = _wind(_finite_float(wind_ms, "invalid_wind") * 3.6) if wind_ms is not None else None
     return WeatherReport(
         provider="met-no",
         location=location,
@@ -326,18 +488,84 @@ _HANDLERS = {
 }
 
 
+def fetch_provider(provider: str, *, location: str, latitude: float, longitude: float, timezone_name: str,
+                   days: int = 1, timeout: float = 8.0, fetcher: Fetcher = default_fetch) -> WeatherReport:
+    """Fetch from a single named provider within `timeout`; raises ProviderError on any failure."""
+    handler = _HANDLERS.get(provider)
+    if handler is None:
+        raise ProviderError("unknown_provider")
+    if timeout <= 0:
+        raise ProviderError("deadline_exceeded")
+    try:
+        return handler(location, latitude, longitude, timezone_name, days, timeout, fetcher)
+    except ProviderError:
+        raise
+    except Exception as error:
+        raise ProviderError(type(error).__name__) from error
+
+
+def _authorize_bounded(authorize: Callable[[str, float], bool], provider: str, timeout: float) -> bool:
+    """Run an authorization callback within the remaining wall-clock budget, failing closed on error/timeout."""
+    if timeout <= 0:
+        return False
+    if not _FETCH_SLOTS.acquire(timeout=min(timeout, 0.25)):
+        return False
+    outcome: list[bool] = []
+
+    def worker() -> None:
+        try:
+            outcome.append(bool(authorize(provider, timeout)))
+        except Exception:
+            outcome.append(False)
+        finally:
+            _FETCH_SLOTS.release()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    return bool(outcome and outcome[0])
+
+
 def fetch_weather(*, location: str, latitude: float, longitude: float, timezone_name: str, days: int = 1,
                   allowed_providers: list[str] | tuple[str, ...] = ("open-meteo",),
-                  timeout: float = 8.0, fetcher: Fetcher = default_fetch) -> WeatherReport:
-    """Query only allowlisted weather providers in order; never fall back to an unlisted provider."""
+                  timeout: float = 8.0, fetcher: Fetcher = default_fetch,
+                  authorize_provider: Callable[[str, float], bool] | None = None,
+                  dispatch_guard_for: Callable[[str], DispatchGuard] | None = None) -> WeatherReport:
+    """Query only allowlisted weather providers within one shared wall-clock deadline.
+
+    If authorize_provider is supplied, it is called (bounded by the remaining deadline) before
+    connecting. When using default_fetch with dispatch_guard_for, the guard serializes final
+    authorization and `conn.request(...)` after TLS connect so revocation cannot slip in before send.
+    """
     chosen = [p for p in allowed_providers if p in _HANDLERS]
     if not chosen:
         raise ProviderUnavailable("No approved weather provider is enabled for this workspace.", [])
+    deadline = time.monotonic() + max(0.0, timeout)
     attempted: list[str] = []
     for name in chosen:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if authorize_provider is not None and not _authorize_bounded(authorize_provider, name, remaining):
+            continue
+        # Recompute remaining time AFTER authorization so DB latency is deducted from the HTTP budget.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        provider_fetcher = fetcher
+        if fetcher is default_fetch and dispatch_guard_for is not None:
+            guard = dispatch_guard_for(name)
+
+            def guarded(url: str, req_timeout: float, headers: dict[str, str],
+                        _guard: DispatchGuard = guard) -> bytes:
+                return _default_fetch_guarded(url, req_timeout, headers, dispatch_guard=_guard)
+
+            provider_fetcher = guarded
         attempted.append(name)
         try:
-            return _HANDLERS[name](location, latitude, longitude, timezone_name, days, timeout, fetcher)
+            return fetch_provider(name, location=location, latitude=latitude, longitude=longitude,
+                                  timezone_name=timezone_name, days=days, timeout=remaining,
+                                  fetcher=provider_fetcher)
         except ProviderError:
             continue
     raise ProviderUnavailable("Approved weather providers are currently unavailable.", attempted)

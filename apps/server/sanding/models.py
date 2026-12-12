@@ -320,6 +320,8 @@ class CapabilityGrant(Base):
     allowed_providers: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     config: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     max_calls_per_hour: Mapped[int] = mapped_column(Integer, default=30, server_default="30", nullable=False)
+    # Random id bumped on every grant edit/revocation so in-flight weather admissions cannot survive a change.
+    revision: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), default=uuid.uuid4, nullable=False)
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 
@@ -354,7 +356,7 @@ class CapabilityExecution(Base):
 
     __tablename__ = "capability_executions"
     __table_args__ = (
-        CheckConstraint("outcome in ('ok', 'denied', 'rejected', 'approval_required', 'error')",
+        CheckConstraint("outcome in ('pending', 'ok', 'denied', 'rejected', 'approval_required', 'error')",
                         name="execution_outcome_known"),
     )
 

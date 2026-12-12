@@ -42,7 +42,7 @@ def as_tools(monkeypatch):
 def with_data(session):
     owner = make_owner(session, robot_access=True, memory_access=True)
     services.create_reminder(session, owner, title="Take vitamins", notes="", due_at=utcnow() + timedelta(hours=2),
-                             recurrence="daily")
+                             recurrence="daily", speak_in_quiet_hours=True)
     memory.create_memory(session, owner, "I take my coffee without sugar")
     session.commit()
     return owner
@@ -262,10 +262,16 @@ TOOLS_REFUSED = [
     "SELECT * FROM companion_profiles",
     "SELECT * FROM voice_trials",
     "SELECT * FROM capability_approvals",
+    "SELECT * FROM capability_executions",
     "UPDATE capability_grants SET enabled = true",
     "DELETE FROM capability_grants",
     "INSERT INTO capability_executions (id, owner_id, workspace_id, capability, actor, grant_level, provider, outcome, reason, duration_ms) "
-    "SELECT gen_random_uuid(), owner_id, id, 'weather.forecast', 'owner', 'L1', '', 'ok', 'ok', 0 FROM workspaces LIMIT 1",
+    "SELECT gen_random_uuid(), owner_id, id, 'weather.forecast', 'robot_tool', 'L1', '', 'ok', 'ok', 0 FROM workspaces LIMIT 1",
+    "INSERT INTO capability_executions (id, owner_id, workspace_id, capability, actor, grant_level, provider, outcome, reason, duration_ms) "
+    "SELECT gen_random_uuid(), owner_id, id, 'reminders.create', 'robot_tool', 'L1', '', 'ok', 'ok', 0 FROM workspaces LIMIT 1",
+    "SELECT * FROM public.sanding_app_capability_admit(gen_random_uuid(), gen_random_uuid(), 'weather.forecast', true)",
+    "SELECT public.sanding_app_capability_lock_dispatch(gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'open-meteo', 0)",
+    "SELECT public.sanding_sweep_stale_executions(0)",
     "CREATE TABLE intruder (id int)",
 ]
 
