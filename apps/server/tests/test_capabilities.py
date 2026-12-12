@@ -1592,7 +1592,7 @@ def test_web_search_console_route_and_in_flight_revocation(session, monkeypatch)
             "csrf": csrf_of(bad_key_page), "query": "test",
         })
         assert bad_test.status_code == 200 and "provider not configured" in bad_test.text
-        assert "provider_not_configured" in bad_test.text
+        assert "<td class=\"detail\">provider not configured</td>" in bad_test.text  # the executions table
     finally:
         cfg_settings.cache_clear()
 

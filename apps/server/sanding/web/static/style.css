@@ -419,3 +419,21 @@ details.archive .list-row { color: var(--fg-2); }
 .tag.approved, .tag.consumed { color: var(--check); border-color: var(--check-mark); }
 .tag.pending, .tag.approval_required { color: var(--amber-text); border-color: var(--amber-mark); }
 .tag.denied, .tag.error, .tag.expired { color: var(--refuse); border-color: var(--refuse-mark); }
+
+/* Recent executions: one line per row, header and cells on the same edges. */
+.ledger.exec { margin-top: var(--s2); }
+.ledger.exec th { padding-top: var(--s4); vertical-align: bottom; white-space: nowrap; }
+.ledger.exec td { padding-block: 10px; vertical-align: middle; white-space: nowrap; }
+.ledger.exec td.mono, .ledger.exec td.time { font-size: 0.8125rem; }
+.ledger.exec td.detail { width: 30%; white-space: normal; }
+.ledger.exec .num { text-align: right; padding-right: var(--s5); }
+.ledger.exec .nil { color: var(--fg-3); }
+@media (max-width: 720px) {
+  .ledger.exec th:nth-child(2), .ledger.exec td:nth-child(2) { display: table-cell; }
+  .ledger.exec th:nth-child(3), .ledger.exec td:nth-child(3),
+  .ledger.exec th:nth-child(4), .ledger.exec td:nth-child(4),
+  .ledger.exec th:nth-child(5), .ledger.exec td:nth-child(5),
+  .ledger.exec th:nth-child(7), .ledger.exec td:nth-child(7),
+  .ledger.exec th:nth-child(8), .ledger.exec td:nth-child(8) { display: none; }
+  .ledger.exec .tag { white-space: normal; }
+}
