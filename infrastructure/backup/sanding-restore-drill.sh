@@ -66,6 +66,9 @@ for _ in $(seq 1 60); do
   docker exec "$name" psql -h 127.0.0.1 -U sanding -d sanding -Atc 'select 1' > /dev/null 2>&1 && break
   sleep 1
 done
+# The dump grants to the least-privileged roles (dbroles.py); they are cluster-wide, so create them first.
+docker exec "$name" psql -h 127.0.0.1 -U sanding -d sanding -q -v ON_ERROR_STOP=1 \
+  -c 'CREATE ROLE sanding_app NOLOGIN' -c 'CREATE ROLE sanding_tools NOLOGIN'
 age --decrypt --identity "$identity" "$dump" \
   | docker exec -i "$name" pg_restore -h 127.0.0.1 -U sanding -d sanding --no-owner --exit-on-error
 docker exec "$name" psql -h 127.0.0.1 -U sanding -d sanding -At -c \

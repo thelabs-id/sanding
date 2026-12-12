@@ -13,7 +13,7 @@ import sys
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import memory, services
@@ -52,13 +52,14 @@ def clean_fields(arguments, declared: frozenset[str] = DECLARED_FIELDS) -> dict:
 
 def reminder_consent(owner) -> object:
     """Evaluated inside each data query, so a revocation that commits mid-call takes effect at once."""
-    return exists().where(Owner.id == owner.id, Owner.robot_reminder_access.is_(True),
-                          Owner.robot_access_approved_at.is_not(None))
+    # Select the id only: the robot tools' role cannot read every owner column (dbroles.py).
+    return select(Owner.id).where(Owner.id == owner.id, Owner.robot_reminder_access.is_(True),
+                                  Owner.robot_access_approved_at.is_not(None)).exists()
 
 
 def memory_consent(owner) -> object:
-    return exists().where(Owner.id == owner.id, Owner.robot_memory_access.is_(True),
-                          Owner.robot_memory_approved_at.is_not(None))
+    return select(Owner.id).where(Owner.id == owner.id, Owner.robot_memory_access.is_(True),
+                                  Owner.robot_memory_approved_at.is_not(None)).exists()
 
 
 def audit_call(username: str, outcome: str, reason: str, fields: dict, tool: str = "unknown") -> None:

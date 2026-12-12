@@ -15,7 +15,7 @@ Evidence for the R1 release gate's security checks (ROADMAP R1 gate, SECURITY.md
 **Result:** not yet passing. These items remain open:
 - two owner decisions: approving the vendor route's caller-binding limit (#2), and removing the public R0 bench route (#5);
 - host hardening that needs the owner's SSH key first (H1, H2);
-- the database-role split (#4b);
+- the database-role split (#4b) is built and tested, but production moves to the new roles only after the deploy step in DEPLOYMENT.md;
 - the Caddy body limit (#9);
 - items that depend on the backup and offsite decision (#6, #7, #16).
 
@@ -49,7 +49,7 @@ P0 = exploitable now, P1 = before the pilot, P2 = should fix, P3 = hardening.
 | 2 | P1 | The vendor access point maps every call to the configured owner. Sanding cannot tell which device or speaker asked. | **Open: owner approval.** This is inherent to the factory route (ADR 0001). Approve it as a known limitation, and run a revocation drill: turn both grants off, rotate the vendor endpoint, and confirm the old one fails. |
 | 3 | P1 | No call budget at the robot tool boundary. | **Fixed.** The connector admits 20 tool calls a minute and 400 a day, counting known and unknown tools, before they reach the tool process. The budget lasts for the connector's lifetime, so reconnecting does not refill it; restarting the container does. Refused calls get a tool error and do no database work, apart from one aggregate audit row a minute. |
 | 4 | P1 | The robot connector and the worker held the console's session-signing and encryption keys. | **Fixed:** Compose withholds both keys from them. |
-| 4b | P1 | All services use the PostgreSQL bootstrap superuser. | **Open: next work.** Separate roles for migrations, the app and the robot tools, each limited to what it needs. |
+| 4b | P1 | All services use the PostgreSQL bootstrap superuser. | **Fixed in code; closes when production runs `sanding-db-roles.py`.** Migration 0006 creates `sanding_app` (console, worker, CLI: data only; it can add audit events but never change or delete them, and cannot change the schema or the migration version) and `sanding_tools` (the robot connector and its tool process: reads only what the three tools use, never the password hash or authenticator secret, and writes only memory suggestions, audit events and its heartbeat). The bootstrap superuser runs only migrations, post-restore, credential resets and backups. The whole test suite runs as `sanding_app`, the stdio tool test runs as `sanding_tools`, and `test_dbroles.py` checks 21 refusals. |
 | 5 | P1 | Caddy publicly routes `/xiaozhi/*` to the R0 bench bridge. | **Open: owner decision.** It is protected by a 32-character pairing code and device token, but no longer needed on the factory route. Recommended: remove the route and stop the R0 services. |
 | 6 | P1 | The restore drill proves a database import, not full recovery. | **Open: blocked on backups.** The gate drill must use a copy retrieved from offsite, time retrieval through console sign-in, and check the restored state. It needs the backup key and destination. |
 | 7 | P1 | Backup files have checksums but no proof of who produced them. | **Open: with backup setup.** Sign a manifest with a key kept apart from the backup store, and use immutable retention at the destination. |

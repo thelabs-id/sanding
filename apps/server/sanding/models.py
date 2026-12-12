@@ -43,8 +43,10 @@ class Owner(Base):
 
     id: Mapped[uuid.UUID] = _id()
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
-    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
-    totp_secret_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    # Deferred: loaded only when used (sign-in, credential changes), so ordinary owner queries work
+    # for the robot tools' database role, which cannot read these columns (dbroles.py).
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False, deferred=True)
+    totp_secret_enc: Mapped[str] = mapped_column(Text, nullable=False, deferred=True)
     totp_last_step: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Jakarta", nullable=False)
     quiet_start: Mapped[time] = mapped_column(Time, default=time(22, 0), nullable=False)

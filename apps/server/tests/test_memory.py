@@ -11,7 +11,7 @@ from sanding.db import session_scope
 from sanding.models import AuditEvent, Memory, Owner
 from sanding.web.app import app
 
-from .conftest import make_owner
+from .conftest import admin_engine, make_owner
 from .test_web import client, csrf_of, login  # noqa: F401 (client is a fixture)
 
 
@@ -414,9 +414,10 @@ def test_allowance_does_not_reveal_private_matches(session):
     session.commit()
 
     def scenario(probe_text, already_used):
-        session.execute(delete(AuditEvent))
         session.execute(delete(Memory).where(Memory.source_type == "robot"))
         session.commit()
+        with admin_engine.begin() as conn:  # test setup: the application role cannot delete audit events
+            conn.execute(delete(AuditEvent))
         for i in range(already_used):
             remember(f"I like song number {i}")
         return [remember(probe_text), remember("I like a brand new song")]
@@ -463,8 +464,9 @@ def test_a_ledger_gap_quarantines_every_snapshot_that_predates_it(session, ledge
     assert restore_and_count_quarantined() == 0
     # Restoring the old pre-gap dump again (no acknowledgment inside it) quarantines again.
     session.execute(update(Memory).values(status="active", review_reason=""))
-    session.execute(delete(AuditEvent).where(AuditEvent.action == memory.GAP_ACKNOWLEDGED))
     session.commit()
+    with admin_engine.begin() as conn:  # as if the older dump were restored (audit rows are append-only)
+        conn.execute(delete(AuditEvent).where(AuditEvent.action == memory.GAP_ACKNOWLEDGED))
     assert restore_and_count_quarantined() == 2
 
 

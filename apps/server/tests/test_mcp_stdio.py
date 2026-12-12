@@ -14,6 +14,7 @@ import sys
 
 from sqlalchemy import select
 
+from sanding import dbroles
 from sanding.models import AuditEvent, Memory
 
 from .conftest import make_owner
@@ -22,10 +23,12 @@ TIMEOUT = 60
 
 
 class StdioServer:
+    """The real tool process, connected as the robot tools' database role, as in production."""
+
     def __init__(self):
         self.proc = subprocess.Popen([sys.executable, "-m", "sanding.mcp_tools"], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                     env=dict(os.environ))
+                                     env=dict(os.environ, PGOPTIONS=f"-c role={dbroles.TOOLS}"))
         self.next_id = 0
 
     def send(self, message):
