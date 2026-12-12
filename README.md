@@ -84,7 +84,7 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
 |---|---|---|
 | **R0** | Feasibility spike on real hardware | ✅ Closed. Pilot route chosen in [ADR 0001](docs/adr/0001-pilot-voice-route.md). |
 | **R1** | Talking companion: personal pilot | 🟡 Foundation built and deployed. Device checks and pilot still open. |
-| **R2** | Working companion: capability registry, grants, bound approvals & first read-only external capability | 🟡 Initial capability slice (`CAP-01`, `CAP-02` L0–L4, `CAP-03`, partial `UI-02`) and zero-account weather (`sanding_weather`) implemented for testing; R1 pilot review & broader R2 (`MEM-03`, `WS-02`, `TASK-02`, `PRO-02`, `L5` delegation, workspace/usage console views) open |
+| **R2** | Working companion: capability registry, grants, bound approvals & read-only external capabilities | 🟡 Initial capability slice (`CAP-01`, `CAP-02` L0–L4, `CAP-03`, partial `UI-02`) with weather (`sanding_weather`) and web search (`sanding_search`: SearXNG primary + Jina AI fallback) implemented for testing; R1 pilot review & broader R2 (`MEM-03`, `WS-02`, `TASK-02`, `PRO-02`, `L5` delegation, workspace/usage console views) open |
 | **R3** | Proactive companion: briefings, delegation, adaptation | ⬜ Planned |
 
 ### Built and tested
@@ -118,10 +118,12 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   single-use approvals bound by SHA-256 hash and nonce to exact owner,
   workspace, capability and arguments (`CAP-01`, partial `CAP-02`/`UI-02`,
   `CAP-03`). Includes `sanding_weather` (zero-account Open-Meteo primary with
-  optional MET Norway fallback) and `sanding_search` (Jina AI Search via
-  `s.jina.ai` with server-side `JINA_PAYG_API_KEY`); external outputs never
-  enter durable memory automatically. Workspace settings and provider-usage
-  views remain planned for broader R2.
+  optional MET Norway fallback and preset city options) and `sanding_search`
+  (self-hosted SearXNG primary forwarding queries to configured upstream
+  engines, with optional Jina AI Search `s.jina.ai` fallback); external
+  outputs never enter durable memory automatically and queries are never
+  written to audit logs. Workspace settings and provider-usage views remain
+  planned for broader R2.
 - **Operations.** Docker Compose on one VPS. Nightly backups are encrypted with
   [age](https://age-encryption.org) to a key kept offline and copied offsite
   with rclone. A restore drill decrypts the newest backup into a throwaway

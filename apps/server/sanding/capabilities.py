@@ -93,8 +93,9 @@ REGISTRY: dict[str, CapabilitySpec] = {
     WEB_SEARCH: CapabilitySpec(
         name=WEB_SEARCH,
         title="Web search",
-        description="Read-only web search via Jina AI Search (s.jina.ai) returning titles, URLs and concise "
-                    "snippets. Uses JINA_PAYG_API_KEY from server environment. Never writes to memory.",
+        description="Read-only web search returning titles, URLs and concise snippets via self-hosted "
+                    "SearXNG (which forwards queries to upstream engines) and optional Jina AI Search "
+                    "(s.jina.ai) fallback. Never writes to memory.",
         risk="low",
         read_only=True,
         min_execute_level="L1",
@@ -104,7 +105,7 @@ REGISTRY: dict[str, CapabilitySpec] = {
         timeout_seconds=12.0,
         mcp_tool="sanding_search",
         available_providers=search.PROVIDERS,
-        default_providers=("jina",),
+        default_providers=("searxng",),
         requires_external_terms=True,
         default_config={"max_results": search.DEFAULT_MAX_RESULTS},
     ),
@@ -909,7 +910,7 @@ def run_weather(owner_id: uuid.UUID, workspace_id: uuid.UUID, arguments: dict[st
 
 
 def admit_search(session: Session, owner: Owner, workspace: Workspace, arguments: dict[str, Any] | None = None, *,
-                 actor: str = "owner", api_key: str | None = None,
+                 actor: str = "owner", api_key: str | None = None, searxng_url: str | None = None,
                  audit_fields: dict[str, Any] | None = None) -> tuple[SearchAdmission | None, ExecutionResult | None]:
     """Phase 1 for web search: validate & reserve a quota slot in a short DB transaction (no HTTP yet)."""
     started = time.monotonic()
@@ -933,13 +934,16 @@ def admit_search(session: Session, owner: Owner, workspace: Workspace, arguments
         return None, ExecutionResult("rejected", "invalid_arguments")
 
     resolved_key = settings().jina_api_key if api_key is None else api_key
-    if not search.is_valid_api_key(resolved_key):
-        grant = get_grant(session, owner, workspace, WEB_SEARCH, refresh=True)
-        if grant is None or not grant.enabled or grant.approved_at is None or grant.grant_level == "L0":
-            _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
-                                  grant_level="L0", provider="", outcome="denied", reason="grant_disabled",
-                                  duration_ms=elapsed(), audit_fields=audit_fields)
-            return None, ExecutionResult("denied", "grant_disabled")
+    resolved_searxng = settings().searxng_url if searxng_url is None else searxng_url
+    grant = get_grant(session, owner, workspace, WEB_SEARCH, refresh=True)
+    if grant is None or not grant.enabled or grant.approved_at is None or grant.grant_level == "L0":
+        _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                              grant_level="L0", provider="", outcome="denied", reason="grant_disabled",
+                              duration_ms=elapsed(), audit_fields=audit_fields)
+        return None, ExecutionResult("denied", "grant_disabled")
+    if not search.has_configured_provider(
+        grant.allowed_providers or (), api_key=resolved_key, searxng_url=resolved_searxng,
+    ):
         _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
                               grant_level=grant.grant_level, provider="", outcome="rejected",
                               reason="provider_not_configured", duration_ms=elapsed(), audit_fields=audit_fields)
@@ -1026,7 +1030,7 @@ def finish_search(session: Session, owner: Owner, workspace: Workspace, admissio
 
 def run_search(owner_id: uuid.UUID, workspace_id: uuid.UUID, arguments: dict[str, Any] | None = None, *,
                actor: str = "owner", fetcher: search.Fetcher | None = None,
-               api_key: str | None = None,
+               api_key: str | None = None, searxng_url: str | None = None,
                audit_fields: dict[str, Any] | None = None,
                pre_admit: Callable[[Session, Owner], None] | None = None,
                expected_session_epoch: int | None = None) -> ExecutionResult:
@@ -1039,7 +1043,7 @@ def run_search(owner_id: uuid.UUID, workspace_id: uuid.UUID, arguments: dict[str
         if pre_admit is not None:
             pre_admit(session, owner)
         admission, denied = admit_search(session, owner, workspace, arguments, actor=actor,
-                                         api_key=api_key, audit_fields=audit_fields)
+                                         api_key=api_key, searxng_url=searxng_url, audit_fields=audit_fields)
     if denied is not None or admission is None:
         return denied or ExecutionResult("denied", "grant_disabled")
 
@@ -1058,6 +1062,7 @@ def run_search(owner_id: uuid.UUID, workspace_id: uuid.UUID, arguments: dict[str
         return make_guard
 
     resolved_key = settings().jina_api_key if api_key is None else api_key
+    resolved_searxng = settings().searxng_url if searxng_url is None else searxng_url
     error_reason = "provider_unavailable"
     try:
         report: search.SearchReport | None = search.fetch_search(
@@ -1065,6 +1070,7 @@ def run_search(owner_id: uuid.UUID, workspace_id: uuid.UUID, arguments: dict[str
             max_results=admission.max_results,
             allowed_providers=admission.allowed_providers,
             api_key=resolved_key,
+            searxng_url=resolved_searxng,
             timeout=admission.timeout_seconds,
             fetcher=fetcher,
             authorize_provider=authorize_next,

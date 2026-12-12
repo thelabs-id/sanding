@@ -60,7 +60,7 @@
             {% for p in spec.available_providers %}
             <label class="check">
               <input type="checkbox" name="providers" value="{{ p }}" {% if p in active_providers %}checked{% endif %}>
-              <span><span class="mono">{{ p }}</span>{% if p == 'open-meteo' %} — primary zero-account forecast{% elif p == 'met-no' %} — fallback zero-account forecast (MET Norway){% elif p == 'jina' %} — Jina AI Search API (<span class="mono">s.jina.ai</span>){% endif %}</span>
+              <span><span class="mono">{{ p }}</span>{% if p == 'open-meteo' %} — primary zero-account forecast{% elif p == 'met-no' %} — fallback zero-account forecast (MET Norway){% elif p == 'searxng' %} — primary self-hosted metasearch (SearXNG; forwards queries to upstream engines){% elif p == 'jina' %} — fallback Jina AI Search API (<span class="mono">s.jina.ai</span>){% endif %}</span>
             </label>
             {% endfor %}
           </fieldset>
@@ -101,10 +101,13 @@
             <input name="max_results" type="number" min="1" max="5" required value="{{ search_cfg.get('max_results', 5) }}">
             <span class="hint">Returns concise titles, URLs and snippets only (no full-page scraping).</span>
           </label>
-          {% if jina_configured %}
-          <p class="meta"><span class="status ok">JINA_PAYG_API_KEY configured on server</span></p>
-          {% else %}
-          <p class="callout warn">JINA_PAYG_API_KEY is missing or malformed in the server environment. Configure a valid single-line key in the server app environment file before testing or using search.</p>
+          <p class="meta">
+            {% if searxng_configured %}<span class="status ok">SearXNG configured</span>{% else %}<span class="status bad">SearXNG not configured</span>{% endif %}
+            ·
+            {% if jina_configured %}<span class="status ok">Jina API key configured</span>{% else %}<span class="status bad">Jina API key missing/malformed</span>{% endif %}
+          </p>
+          {% if not jina_configured and not searxng_configured %}
+          <p class="callout warn">Neither JINA_PAYG_API_KEY nor SANDING_SEARXNG_URL is configured with a valid value on the server.</p>
           {% endif %}
           {% endif %}
 
@@ -113,7 +116,11 @@
           {% endif %}
           {% if spec.requires_external_terms %}
           <div class="callout">
-            <p>{% if grant and grant.approved_at %}Adding a new external provider also requires confirming terms and a recent sign-in.{% elif spec.name == 'web.search' %}Enabling this capability sends your search queries to Jina AI (<span class="mono">s.jina.ai</span>) and lets the robot look up web information when asked. Search results never enter durable memory automatically.{% else %}Enabling this capability sends your configured coordinates to the selected public weather provider(s) and lets the robot share the forecast when asked. No external account or login is required.{% endif %}</p>
+            {% if spec.name == 'web.search' %}
+            <p>Web search sends your queries to external search services: SearXNG forwards queries from this server to its configured upstream third-party engines (such as Google, Bing, DuckDuckGo and Wikipedia), and Jina AI sends queries to <span class="mono">s.jina.ai</span>. Search results never enter durable memory automatically.{% if grant and grant.approved_at %} Adding a new external provider also requires confirming terms and a recent sign-in.{% endif %}</p>
+            {% else %}
+            <p>{% if grant and grant.approved_at %}Adding a new external provider also requires confirming terms and a recent sign-in.{% else %}Enabling this capability sends your configured coordinates to the selected public weather provider(s) and lets the robot share the forecast when asked. No external account or login is required.{% endif %}</p>
+            {% endif %}
             <label class="check"><input type="checkbox" name="terms_reviewed" {% if is_weather and weather_ui.terms_reviewed %}checked{% endif %}>
               <span>{% if spec.name == 'web.search' %}I approve sending search queries to the selected external search provider(s).{% else %}I approve sharing my configured location with the selected weather provider(s).{% endif %}</span></label>
           </div>

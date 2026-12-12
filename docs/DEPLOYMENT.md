@@ -10,7 +10,8 @@ The R1 runtime runs on one Ubuntu VPS with Docker Compose. The host's Caddy term
 | `migrate` | `alembic upgrade head`, then exits | none |
 | `api` | Console and health checks (`sanding.web.app`) | `127.0.0.1:8000` behind Caddy |
 | `worker` | Reminder scheduler (`sanding.worker`) | none |
-| `mcp` | Outbound connector to the XiaoZhi MCP access point (`sanding.mcp_connector`). It serves the `sanding_reminders` tool | outbound WSS only |
+| `mcp` | Outbound connector to the XiaoZhi MCP access point (`sanding.mcp_connector`). It serves `sanding_reminders`, `sanding_preferences`, `sanding_remember`, `sanding_weather` and `sanding_search` | outbound WSS only |
+| `searxng` | Private self-hosted SearXNG JSON metasearch backend (`web.search` free primary) | Compose network only |
 
 The app containers run as a non-root user with a read-only root filesystem, no added capabilities and memory limits. Logs go to journald and are tagged `sanding-<container>`.
 
@@ -23,6 +24,7 @@ Secrets stay out of Git and out of the images. They live in root-owned files tha
 | `/etc/sanding/app.env` | `DATABASE_URL` (the `sanding_app` role), `SANDING_SECRET_KEY` (session signing), `SANDING_DATA_KEY` (Fernet key for stored TOTP secrets), `SANDING_TIMEZONE`, `SANDING_MCP_OWNER`, optional `JINA_PAYG_API_KEY` (Jina AI Search API key; cleared on `worker` and `migrate`) |
 | `/etc/sanding/mcp.env` | `MCP_ENDPOINT`, the StackChan World access point address, which is a credential; `DATABASE_URL` (the `sanding_tools` role) |
 | `/etc/sanding/migrate.env` | `DATABASE_URL` (the database owner), used only by the `migrate` service |
+| `/etc/sanding/searxng.env` | Optional `SEARXNG_SECRET` (32-byte hex secret for the `searxng` container; if absent, the container generates an ephemeral 256-bit secret at startup) |
 
 Generate keys with `docker compose run --rm api python -m sanding.cli generate-keys`. `SANDING_DATA_KEY` is not stored in database backups. Keep a separate offline copy. Without it, MFA secrets cannot be decrypted after a restore, and every owner must run `reset-mfa`.
 
@@ -79,7 +81,7 @@ The `mcp` connector publishes `sanding_reminders` to the factory XiaoZhi agent. 
 
 The connector also publishes `sanding_preferences` (confirmed preferences, optionally narrowed by a topic) and `sanding_remember` (the robot suggests a preference the owner asked it to remember). They have their own switch and consent, **Settings → Robot memory**; reminder approval does not cover them. A suggestion waits on the **Memory** page and is never returned to the robot until the owner confirms it. Preferences marked private are never returned. Text that looks like a password, code or account number is refused from both the console and the robot.
 
-The connector also publishes `sanding_weather` (read-only current weather and 1–3 day forecast via zero-account Open-Meteo and optional MET Norway fallback) and `sanding_search` (read-only web search via Jina AI Search `s.jina.ai`, requiring `JINA_PAYG_API_KEY` in `/etc/sanding/app.env`). Both stay off by default until enabled on the **Capabilities** page with a recent sign-in and explicit provider terms approval. External capability outputs never enter durable memory automatically, queries are never written to audit logs, and `post-restore` disables all capability grants and expires pending approvals.
+The connector also publishes `sanding_weather` (read-only current weather and 1–3 day forecast via zero-account Open-Meteo and optional MET Norway fallback, with preset city coordinates or custom coordinates) and `sanding_search` (read-only web search via the internal `searxng` container primary — running non-root on a read-only filesystem with `infrastructure/deployment/searxng-settings.yml` and forwarding queries to its configured upstream engines — plus optional Jina AI Search `s.jina.ai` fallback). `SANDING_SEARXNG_URL` and `JINA_PAYG_API_KEY` are exposed only to `api` and `mcp` (cleared on `worker` and `migrate`). Both capabilities stay off by default until enabled on the **Capabilities** page with a recent sign-in and explicit provider terms approval. External capability outputs never enter durable memory automatically, queries are never written to audit logs, and `post-restore` disables all capability grants and expires pending approvals.
 
 ## Backup and restore
 Backups are encrypted with [age](https://age-encryption.org) to a public key; the private key stays offline, so neither the VPS nor the offsite store can read them.

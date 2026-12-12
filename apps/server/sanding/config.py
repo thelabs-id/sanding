@@ -21,6 +21,7 @@ class Settings:
     worker_interval: float
     mcp_owner: str
     jina_api_key: str = field(default="", repr=False)
+    searxng_url: str = ""
 
 
 @lru_cache
@@ -35,4 +36,5 @@ def settings() -> Settings:
         worker_interval=float(os.getenv("SANDING_WORKER_INTERVAL", "15")),
         mcp_owner=os.getenv("SANDING_MCP_OWNER", ""),
         jina_api_key=os.getenv("JINA_PAYG_API_KEY", "").strip(),
+        searxng_url=os.getenv("SANDING_SEARXNG_URL", "").strip(),
     )

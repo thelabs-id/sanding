@@ -48,6 +48,7 @@ services:
         required: false
     environment:
       JINA_PAYG_API_KEY: ""
+      SANDING_SEARXNG_URL: ""
     restart: "no"
     volumes:  # read by post-restore; must already exist (docs/DEPLOYMENT.md), never created as root
       - type: bind
@@ -62,6 +63,8 @@ services:
     <<: *app
     ports:
       - "127.0.0.1:8000:8000"
+    environment:
+      SANDING_SEARXNG_URL: http://searxng:8080
     volumes:  # memory deletion ledger, kept outside the database (docs/MEMORY.md)
       - type: bind
         source: ${SANDING_LEDGER_DIR:-/var/lib/sanding/ledger}
@@ -86,6 +89,7 @@ services:
       SANDING_SECRET_KEY: ""
       SANDING_DATA_KEY: ""
       JINA_PAYG_API_KEY: ""
+      SANDING_SEARXNG_URL: ""
     mem_limit: 256m
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -98,9 +102,55 @@ services:
       # The vendor-facing process never holds the console's signing or encryption keys.
       SANDING_SECRET_KEY: ""
       SANDING_DATA_KEY: ""
+      SANDING_SEARXNG_URL: http://searxng:8080
     mem_limit: 256m
     depends_on:
       migrate: { condition: service_completed_successfully }
+
+  searxng:
+    # Private internal metasearch primary for web.search (never published to the host).
+    image: docker.io/searxng/searxng:latest@sha256:2c7656ab9a5f6d50783c9345174d126c070de859ac784045b603b90db7effcd0
+    user: "977:977"
+    # Generate an ephemeral 256-bit secret when /etc/sanding/searxng.env is absent so fresh
+    # deployments start cleanly under read_only: true without falling back to the placeholder secret.
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        if [ -z "$${SEARXNG_SECRET:-}" ]; then
+          SEARXNG_SECRET="$$(/usr/local/searxng/.venv/bin/python -c 'import secrets; print(secrets.token_hex(32))')"
+          export SEARXNG_SECRET
+        fi
+        exec /usr/local/searxng/entrypoint.sh
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/searxng:uid=977,gid=977,mode=700
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    env_file:
+      - path: /etc/sanding/searxng.env
+        required: false
+    environment:
+      FORCE_OWNERSHIP: "false"
+      GRANIAN_HOST: "0.0.0.0"
+      GRANIAN_PORT: "8080"
+    volumes:
+      - type: bind
+        source: ./infrastructure/deployment/searxng-settings.yml
+        target: /etc/searxng/settings.yml
+        read_only: true
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "/usr/local/searxng/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: journald
+      options: { tag: "sanding-{{.Name}}" }
 
 volumes:
   pgdata:

@@ -755,6 +755,7 @@ def capabilities_page(request: Request, owner=Depends(current_owner), session=De
         weather_ui=weather_ui, weather_preset_groups=weather.PRESET_GROUPS,
         weather_custom_value=weather.CUSTOM_LOCATION_VALUE,
         jina_configured=search.is_valid_api_key(settings().jina_api_key),
+        searxng_configured=search.is_valid_searxng_url(settings().searxng_url),
     )
 
 

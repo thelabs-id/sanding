@@ -1586,8 +1586,8 @@ def test_web_search_console_route_and_in_flight_revocation(session, monkeypatch)
         monkeypatch.setenv("JINA_PAYG_API_KEY", "jina bad key")
         cfg_settings.cache_clear()
         bad_key_page = client.get("/capabilities")
-        assert "JINA_PAYG_API_KEY is missing or malformed" in bad_key_page.text
-        assert "JINA_PAYG_API_KEY configured on server" not in bad_key_page.text
+        assert "Jina API key missing/malformed" in bad_key_page.text
+        assert "Jina API key configured" not in bad_key_page.text
         bad_test = client.post("/capabilities/web.search/test", data={
             "csrf": csrf_of(bad_key_page), "query": "test",
         })
@@ -1825,3 +1825,203 @@ def test_search_client_sanitization_security_and_detached_timeout():
         search._post_with_deadline(DetachedSlowConn(), "/", b"{}", {}, timeout=0.05)  # type: ignore[arg-type]
     elapsed = time.monotonic() - t0
     assert elapsed < 0.5 and shutdown_called.is_set()
+
+
+SEARXNG_OK = json.dumps({
+    "query": "jakarta weather",
+    "results": [
+        {
+            "title": "Bad Scheme",
+            "url": "javascript:alert(1)",
+            "content": "skip",
+        },
+        {
+            "title": "Jakarta\u202e Weather\u200b Forecast",
+            "url": "https://open-meteo.com/jakarta",
+            "content": "Sunny\ud800 and warm in Jakarta.",
+            "engine": "google",
+        },
+        {
+            "title": "Duplicate",
+            "url": "https://open-meteo.com/jakarta",
+            "content": "ignored",
+        },
+        {
+            "title": "BMKG Indonesia",
+            "url": "https://bmkg.go.id/",
+            "content": "Official weather agency.",
+        },
+    ],
+}).encode("utf-8")
+
+
+def test_searxng_provider_validation_fallback_and_locked_dispatch(session, monkeypatch):
+    """SearXNG validates URLs strictly, sanitizes JSON, acts as Jina fallback, and runs through locked dispatch."""
+    import http.client
+
+    # URL validation allows private Compose/loopback http or external https, rejects plaintext external/userinfo/query.
+    assert search.is_valid_searxng_url("http://searxng:8080") is True
+    assert search.is_valid_searxng_url("http://127.0.0.1:8080") is True
+    assert search.is_valid_searxng_url("https://search.example.org") is True
+    assert search.is_valid_searxng_url("http://evil.example:8080") is False
+    assert search.is_valid_searxng_url("http://user:pass@searxng:8080") is False
+    assert search.is_valid_searxng_url("http://searxng:8080?x=1") is False
+    assert search.is_valid_searxng_url("http://searxng?") is False
+    assert search.is_valid_searxng_url("http://searxng#") is False
+    assert search.is_valid_searxng_url("http://searxng:bad") is False
+
+    # Parser strips bidi/ZWSP/lone surrogates, skips bad scheme & duplicates.
+    parsed = search.parse_searxng_response(SEARXNG_OK, query="jakarta", max_results=5)
+    assert parsed.provider == "searxng" and len(parsed.results) == 2
+    assert parsed.results[0].title == "Jakarta Weather Forecast"
+    assert parsed.results[0].snippet == "Sunny and warm in Jakarta."
+    assert parsed.results[1].url == "https://bmkg.go.id/"
+
+    with pytest.raises(search.SearchError, match="provider_host_disallowed"):
+        search._fetch_searxng_direct("http://evil.example/search?q=test&format=json", 1.0, {})
+
+    # Fallback: Jina fails (or key missing) -> falls back to SearXNG without ever sending Authorization header.
+    owner = make_owner(session)
+    ws = services.personal_workspace(session, owner)
+    owner_id, ws_id = owner.id, ws.id
+    capabilities.save_grant(
+        session, owner, ws, capabilities.WEB_SEARCH, enabled=True, grant_level="L1",
+        allowed_providers=["jina", "searxng"], config={"max_results": 2}, max_calls_per_hour=10,
+        terms_reviewed=True, fresh_auth=True,
+    )
+    session.commit()
+
+    calls: list[tuple[str, bool]] = []
+
+    def fallback_fetcher(url: str, body: bytes, timeout: float, headers: dict[str, str]) -> bytes:
+        calls.append((url, "Authorization" in headers))
+        if "s.jina.ai" in url:
+            raise search.SearchError("provider_rate_limited")
+        assert body == b"" and "Authorization" not in headers
+        return SEARXNG_OK
+
+    res = capabilities.run_search(
+        owner_id, ws_id, {"query": "jakarta weather"}, actor="robot_tool",
+        fetcher=fallback_fetcher, api_key="jina_fake_key", searxng_url="http://searxng:8080",
+    )
+    assert res.outcome == "ok" and res.provider == "searxng" and len(res.data["results"]) == 2
+    assert len(calls) == 2 and calls[0][1] is True and calls[1][1] is False
+
+    # Fallback: SearXNG primary returns empty results (upstream throttled) -> falls back to Jina.
+    capabilities.save_grant(
+        session, owner, ws, capabilities.WEB_SEARCH, enabled=True, grant_level="L1",
+        allowed_providers=["searxng", "jina"], config={"max_results": 2}, max_calls_per_hour=10,
+        terms_reviewed=True, fresh_auth=True,
+    )
+    session.commit()
+
+    primary_calls: list[str] = []
+
+    def empty_searxng_then_jina(url: str, body: bytes, timeout: float, headers: dict[str, str]) -> bytes:
+        primary_calls.append(url)
+        if "searxng" in url:
+            assert "Authorization" not in headers
+            return b'{"results": []}'
+        assert headers["Authorization"] == "Bearer jina_fake_key"
+        return JINA_OK
+
+    res_fb = capabilities.run_search(
+        owner_id, ws_id, {"query": "jakarta weather"}, actor="robot_tool",
+        fetcher=empty_searxng_then_jina, api_key="jina_fake_key", searxng_url="http://searxng:8080",
+    )
+    assert res_fb.outcome == "ok" and res_fb.provider == "jina" and len(res_fb.data["results"]) == 2
+    assert len(primary_calls) == 2 and "searxng" in primary_calls[0] and "s.jina.ai" in primary_calls[1]
+
+    # Fallback: SearXNG primary stalls and hits its capped attempt timeout -> Jina is separately authorized and succeeds.
+    auth_calls: list[str] = []
+    seen_timeouts: list[tuple[str, float]] = []
+
+    def stalled_searxng_then_jina(url: str, body: bytes, timeout: float, headers: dict[str, str]) -> bytes:
+        seen_timeouts.append((url, timeout))
+        if "searxng" in url:
+            raise search.SearchError("deadline_exceeded")
+        return JINA_OK
+
+    stalled_report = search.fetch_search(
+        query="jakarta weather", max_results=2, allowed_providers=("searxng", "jina"),
+        api_key="jina_fake_key", searxng_url="http://searxng:8080", timeout=10.0,
+        fetcher=stalled_searxng_then_jina,
+        authorize_provider=lambda prov, rem: (auth_calls.append(prov) or True),
+    )
+    assert stalled_report.provider == "jina" and len(stalled_report.results) == 2
+    assert auth_calls == ["searxng", "jina"]
+    assert seen_timeouts[0][1] <= 5.05  # primary capped at half the shared budget
+
+    # Empty SearXNG answer is preserved if Jina fallback subsequently hits deadline_exceeded.
+    def empty_searxng_then_jina_timeout(url: str, body: bytes, timeout: float, headers: dict[str, str]) -> bytes:
+        if "searxng" in url:
+            return b'{"results": []}'
+        raise search.SearchError("deadline_exceeded")
+
+    empty_preserved = search.fetch_search(
+        query="obscure query", max_results=2, allowed_providers=("searxng", "jina"),
+        api_key="jina_fake_key", searxng_url="http://searxng:8080", timeout=6.0,
+        fetcher=empty_searxng_then_jina_timeout,
+    )
+    assert empty_preserved.provider == "searxng" and empty_preserved.results == []
+
+    # Unconfigured fallback (missing Jina key) does NOT mask a primary SearXNG outage.
+    with pytest.raises(search.SearchError, match="provider_http_error"):
+        search.fetch_search(
+            query="outage", max_results=2, allowed_providers=("searxng", "jina"),
+            api_key="", searxng_url="http://searxng:8080", timeout=6.0,
+            fetcher=lambda u, b, t, h: (_ for _ in ()).throw(search.SearchError("provider_http_error")),
+        )
+
+    # SearXNG-only grant works with NO Jina API key through the real locked HTTPConnection dispatch path.
+    capabilities.save_grant(
+        session, owner, ws, capabilities.WEB_SEARCH, enabled=True, grant_level="L1",
+        allowed_providers=["searxng"], config={"max_results": 2}, max_calls_per_hour=10,
+        terms_reviewed=True, fresh_auth=True,
+    )
+    session.commit()
+
+    sent: list[tuple[str, str, str]] = []
+
+    class FakeHTTPConn:
+        def __init__(self, host, port=80, timeout=None):
+            self.host = host
+            self.port = port
+            self.timeout = timeout
+            self.sock = None
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            assert "Authorization" not in (headers or {})
+            sent.append((method, f"{self.host}:{self.port}", path))
+
+        def getresponse(self):
+            class Resp:
+                status = 200
+
+                def __init__(self):
+                    self._done = False
+
+                def read1(self, n):
+                    if self._done:
+                        return b""
+                    self._done = True
+                    return SEARXNG_OK
+
+                def close(self):
+                    pass
+
+            return Resp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", FakeHTTPConn)
+    r_free = capabilities.run_search(
+        owner_id, ws_id, {"query": "jakarta weather"}, actor="robot_tool",
+        api_key="", searxng_url="http://searxng:8080",
+    )
+    assert r_free.outcome == "ok" and r_free.provider == "searxng" and len(r_free.data["results"]) == 2
+    assert sent == [("GET", "searxng:8080", "/search?q=jakarta+weather&format=json")]
