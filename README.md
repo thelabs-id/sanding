@@ -118,7 +118,7 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   access off until the owner approves it again.
 - **Measurements for the release gate.** The **Measurements** page and
   `sanding.cli report` show voice speed, reminder timing, availability and
-  restore drills against the provisional NFR-01–04 targets. Voice trials are
+  restore drills against the R1 NFR-01–04 targets. Voice trials are
   timed by hand on the device; the rest comes from Sanding's own records. See
   [MEASUREMENTS.md](docs/MEASUREMENTS.md).
 - **Continuous integration.** Every push to `main` and every pull request runs

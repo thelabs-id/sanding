@@ -36,12 +36,12 @@ Keep one monorepo; issue per requirement or technical decision; link tests and a
 ## Decision register
 | Decision | Owner / evidence | When |
 |---|---|---|
-| Pilot voice and tool route | Decided 2026-12-11: factory XiaoZhi + MCP ([ADR 0001](adr/0001-pilot-voice-route.md)) | R0/R1 |
+| Pilot voice and tool route | Decided 2026-12-11: factory XiaoZhi + MCP ([ADR 0001](adr/0001-pilot-voice-route.md)). Owner approved R1 pilot limitations (console-only reminders, vendor-owned voice/transcripts, caller-binding limit) on 2026-12-12 | R0/R1 |
 | Firmware and codec for the direct route | Hardware spike | When needed for comparison |
 | Wake word feasibility | Actual device test | R0 |
 | Speech providers and model routing | Latency, quality, cost and privacy tests | R0/R1 |
 | VPS sizing/region | Load and latency benchmark | R1 |
-| Retention and budgets | Owner approval | R1 |
+| Retention, quiet hours, pilot thresholds and budgets | Approved 2026-12-12: retention defaults ([MEMORY.md](MEMORY.md)), quiet hours 22:00–07:00 Asia/Jakarta ([BEHAVIOR.md](BEHAVIOR.md)), NFR-01–04 targets & ≥90% EN/ID task success, Sanding VPS inference cost $0 / N/A on R1 factory route | R1 |
 | Company provider policies | Workspace authorization | R2 |
 | External agent API | Integration contract | R3 |
 | Public release and brand clearance | Owner review | Before public launch |

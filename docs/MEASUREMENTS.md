@@ -6,7 +6,7 @@ The R1 gate ([ROADMAP.md](ROADMAP.md)) asks for NFR-01 to NFR-04 to be benchmark
 docker compose exec api python -m sanding.cli report <owner> [--days 30]
 ```
 
-Every figure comes from records Sanding keeps itself. Each section below says what the figure covers and what it does not. The targets are the provisional values in [REQUIREMENTS.md](../REQUIREMENTS.md) until the owner agrees them.
+Every figure comes from records Sanding keeps itself. Each section below says what the figure covers and what it does not. The owner confirmed these R1 pilot targets on 2026-12-12 ([REQUIREMENTS.md](../REQUIREMENTS.md), [ROADMAP.md](ROADMAP.md)).
 
 ## NFR-01 Voice responsiveness
 
@@ -58,7 +58,7 @@ Because the resolution is one minute, a restart shorter than the gap between sam
 
 ## NFR-04 Recovery
 
-**Target (proposed):** RPO 24 h, RTO 4 h.
+**Target:** RPO 24 h, RTO 4 h.
 
 `infrastructure/backup/sanding-restore-drill.sh` restores an encrypted backup (the newest local one, or a file you name) into a throwaway database. It records the result in Sanding (audit action `ops.restore_drill`) through `python -m sanding.cli record-drill`:
 - pass or fail; a drill that stops on a checksum mismatch or a restore error counts as failed;

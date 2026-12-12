@@ -19,7 +19,7 @@ Use factory XiaoZhi voice for the R1 pilot. Sanding capabilities reach the robot
 
 ## Consequences
 - The vendor controls conversation, persona, voice, transcripts and the interaction state. These are outside Sanding's deletion and provider-switch guarantees (ID-01, AI-01, MEM-02 for conversation content). Vendor terms, processing location and retention need review before personal or company data flows through tools (SECURITY.md).
-- Sanding cannot currently make the robot speak first. Reminders are scheduled on the VPS and recorded in the console. The robot can retrieve them through a tool when asked. Spoken unprompted delivery (PRO-01) remains open. A console-only delivery limitation requires explicit owner approval.
+- Sanding cannot currently make the robot speak first. Reminders are scheduled on the VPS and recorded in the console. The robot can retrieve them through a tool when asked. Spoken unprompted delivery (PRO-01) remains open; the owner approved this console-only / pull-on-request limitation for the R1 pilot on 2026-12-12.
 - Local stop, mute, reconnect and Indonesian replies must be verified on the factory route (DEV-02–05, ID-02). One Indonesian request returned an English reply. Wake word: the owner reports (2026-12-11) that the factory firmware wakes hands-free on the spoken wake word without speaking close to the device; distance and false starts are not yet measured.
 - Real reminder data reaches the vendor only as explicitly approved data (REQUIREMENTS CAP-01): robot access is off by default, and turning it on requires the owner to confirm the vendor-terms review in the console. The approval is timestamped, audited, and cleared when access is turned off. The tool returns titles and times, never notes; reminders marked private are excluded; quiet hours hold back titles of reminders without a quiet-hours opt-in (BEHAVIOR.md).
 - Preferences reach the vendor under a separate approval (Settings → Robot memory). The robot can look up confirmed, non-private preferences and suggest new ones. Suggestions stay unused until the owner confirms them in the console (MEMORY.md, R1 implementation).
@@ -27,3 +27,8 @@ Use factory XiaoZhi voice for the R1 pilot. Sanding capabilities reach the robot
 - The `MCP_ENDPOINT` URL is a credential. Keep it only in the VPS service environment, and document its rotation and revocation behavior.
 
 **Update 2026-12-12:** the direct VPS bench is no longer publicly reachable. Its Caddy route (`/xiaozhi/*`) was removed and the `sanding-bridge` and `sanding-voice` services were stopped and disabled ([SECURITY-REVIEW.md](../SECURITY-REVIEW.md) #5). Its code and unit files remain on the VPS, so it can be restored for a comparison by re-adding the route and starting the services.
+
+**Owner pilot approvals (2026-12-12):** the owner formally approved the following R1 pilot limitations inherent to this route:
+- Console-only / pull-on-request reminder delivery (`PRO-01`; no unsolicited robot speech in R1).
+- Vendor ownership of live conversation voice, persona, interaction state, and conversation history/transcripts (`ID-01`, `AI-01`, `MEM-01`, `MEM-02` for conversation content); Sanding's persistence, provider-independence, and deletion guarantees apply to identity settings, reminders, and explicit preferences.
+- Vendor access point caller-binding limit ([SECURITY-REVIEW.md](../SECURITY-REVIEW.md) #2: Sanding cannot identify which device or speaker initiated a call). The revocation and endpoint-rotation drill remains open before the pilot.
