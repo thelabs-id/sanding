@@ -60,7 +60,8 @@ actual=$(sha256sum "$dump" | cut -d' ' -f1)
 # No network at all (the checks below run inside the container) and a password used only by this run.
 created=1   # from here on, cleanup must remove the container (set first: a failed run may still create it)
 docker run -d --name "$name" --network none -e POSTGRES_PASSWORD="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')" \
-  -e POSTGRES_USER=sanding -e POSTGRES_DB=sanding postgres:17-alpine > /dev/null
+  -e POSTGRES_USER=sanding -e POSTGRES_DB=sanding \
+  postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67 > /dev/null
 # Wait for the final server on TCP: during first-run init a temporary server answers on the socket only.
 for _ in $(seq 1 60); do
   docker exec "$name" psql -h 127.0.0.1 -U sanding -d sanding -Atc 'select 1' > /dev/null 2>&1 && break

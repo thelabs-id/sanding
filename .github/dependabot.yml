@@ -1,9 +1,9 @@
 version: 2
 updates:
-  # Dependabot edits only the ranges in pyproject.toml; it does not read
-  # requirements.lock, which is what the image and CI install. A pull request
-  # from it is a prompt to update the lock by hand and test the new version.
-  # tests/test_lockfile.py fails while the two disagree.
+  # Dependabot edits only the ranges in pyproject.toml; it does not read the
+  # hashed lock files, which are what the image and CI install. A pull request
+  # from it is a prompt to run `apps/server/lock.sh --upgrade-package <name>`
+  # and test the new version. tests/test_lockfile.py fails while they disagree.
   - package-ecosystem: pip
     directory: /apps/server
     schedule: { interval: weekly }
@@ -15,6 +15,9 @@ updates:
         update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /apps/server
+    schedule: { interval: weekly }
+  - package-ecosystem: docker-compose  # the PostgreSQL image digest
+    directory: /
     schedule: { interval: weekly }
   - package-ecosystem: github-actions
     directory: /

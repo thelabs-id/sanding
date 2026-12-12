@@ -119,9 +119,11 @@ chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
 
 ## Tests
 The tests erase every table before each test. They refuse to run unless `SANDING_TEST_DATABASE_URL` points to a database whose name ends in `_test`; they never use `DATABASE_URL`:
+The production image holds neither the tests nor the test packages; build the test stage for them:
 ```sh
+docker build --target test -t sanding-server:test apps/server
 docker run --rm --network <net> -e SANDING_TEST_DATABASE_URL=postgresql+psycopg://sanding:...@<host>/sanding_test \
-  sanding-server:local python -m pytest -q
+  sanding-server:test python -m pytest -q
 ```
 
 ## Continuous integration
@@ -129,10 +131,18 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and eve
 - **Lint:** ruff (configured in `pyproject.toml`), ShellCheck on the backup scripts, and a Compose file check.
 - **Type check:** mypy against the locked dependencies, configured in `pyproject.toml`. Every function body is checked, annotated or not, and `Any` must not leak out of a typed function; it is not `--strict`, so unannotated helpers are allowed.
 - **Tests and migrations:** the full suite against PostgreSQL 17, plus Alembic upgrade, drift check, downgrade and upgrade. The suite includes `test_mcp_stdio.py`, which starts the real robot tools server and speaks raw JSON-RPC to it as the vendor does, and `test_lockfile.py`, which fails when `pyproject.toml` and `requirements.lock` disagree.
-- **Container image:** builds the server image and smoke-tests it.
-- **Secrets and dependencies:** gitleaks over the full history, with known fake test values listed by fingerprint in `.gitleaksignore`, and pip-audit on `requirements.lock`.
+- **Container image:** builds the server image, smoke-tests it, checks that it holds no tests or test packages, and builds the test stage.
+- **Secrets and dependencies:** gitleaks over the full history, with known fake test values listed by fingerprint in `.gitleaksignore`, and pip-audit on `requirements-dev.lock` (every locked package).
 
-Dependabot proposes weekly updates for pip packages, the base image and the workflow's actions. Its pip pull requests change only the ranges in `pyproject.toml`; the image and CI install `requirements.lock`, so such a pull request tests nothing new on its own. To take an update, pin the new version in `requirements.lock` (with any new dependencies it needs), keep the range in `pyproject.toml` consistent, and let CI run. Major versions of `mcp` are ignored: version 2 removed `FastMCP`, which the tools server uses, so moving to it is planned work. Run lint locally with `pip install -e "apps/server[dev]" && ruff check apps/server`.
+## Dependencies
+Every package is pinned with its hashes, and pip refuses anything else:
+- `apps/server/requirements.lock`: the production image (runtime only);
+- `requirements-test.lock`: the test image and CI tests (runtime + tests);
+- `requirements-dev.lock`: CI lint, type checks and pip-audit (+ ruff, mypy).
+
+The application itself is not pip-installed: it runs from its source directory (`PYTHONPATH`), because installing it would fetch an unpinned build backend. The base image (`python:3.13-slim`), PostgreSQL (`docker-compose.yml`, the restore drill, CI) and the workflow's actions are pinned by digest or commit.
+
+Regenerate the locks with `apps/server/lock.sh`, which runs uv in a throwaway container. It keeps every pin unless asked: `./lock.sh --upgrade-package <name>` moves one package. Dependabot proposes weekly updates for pip packages, the base image, the Compose file's PostgreSQL image and the workflow's actions. Its pip pull requests change only the ranges in `pyproject.toml` and are a prompt to run `lock.sh` for that package; `tests/test_lockfile.py` fails while the ranges and the locks disagree. Major versions of `mcp` are ignored: version 2 removed `FastMCP`, which the tools server uses, so moving to it is planned work. A PostgreSQL digest update is a database server change: take a dump first.
 
 When gitleaks flags a value that is deliberately fake, confirm it matches no real key, then add the fingerprint it prints to `.gitleaksignore` with a comment. Never allowlist a real secret: rotate it instead. Pushing changes to `.github/workflows/` needs a GitHub token with the `workflow` scope.
 
