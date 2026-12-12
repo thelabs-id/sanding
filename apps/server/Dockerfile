@@ -8,9 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_ROOT_USE
 RUN useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin sanding
 WORKDIR /app
 
-# Every package and its hash are pinned (./lock.sh); pip refuses anything else.
+# Every package and its hash are pinned (./lock.sh); pip refuses anything else, and wheels only,
+# so no source build can fetch an unpinned build backend.
 COPY requirements.lock .
-RUN pip install --no-deps --require-hashes -r requirements.lock
+RUN pip install --no-deps --require-hashes --only-binary=:all: -r requirements.lock
 
 # The application runs from /app (PYTHONPATH), not installed: installing it would fetch an
 # unpinned build backend from PyPI.
@@ -21,7 +22,7 @@ COPY sanding ./sanding
 
 FROM base AS test
 COPY requirements-test.lock requirements-dev.lock ./
-RUN pip install --no-deps --require-hashes -r requirements-test.lock
+RUN pip install --no-deps --require-hashes --only-binary=:all: -r requirements-test.lock
 COPY tests ./tests
 USER sanding
 

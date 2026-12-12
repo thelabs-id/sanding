@@ -137,8 +137,10 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and eve
 ## Dependencies
 Every package is pinned with its hashes, and pip refuses anything else:
 - `apps/server/requirements.lock`: the production image (runtime only);
-- `requirements-test.lock`: the test image and CI tests (runtime + tests);
-- `requirements-dev.lock`: CI lint, type checks and pip-audit (+ ruff, mypy).
+- `requirements-test.lock`: the test image (runtime + tests);
+- `requirements-dev.lock`: CI's lint, type check, tests and pip-audit (+ ruff, mypy).
+
+They target CPython 3.13 on x86-64 Linux and install wheels only (`--only-binary=:all:`), so no source build can fetch an unpinned build backend.
 
 The application itself is not pip-installed: it runs from its source directory (`PYTHONPATH`), because installing it would fetch an unpinned build backend. The base image (`python:3.13-slim`), PostgreSQL (`docker-compose.yml`, the restore drill, CI) and the workflow's actions are pinned by digest or commit.
 

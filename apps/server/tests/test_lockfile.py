@@ -1,8 +1,8 @@
 """The image and CI install the hashed lock files, not the ranges in pyproject.toml (./lock.sh).
 
 - requirements.lock: the production image (runtime dependencies only);
-- requirements-test.lock: the test image and CI tests (runtime + test);
-- requirements-dev.lock: CI lint and type checks (runtime + test + dev).
+- requirements-test.lock: the test image (runtime + test);
+- requirements-dev.lock: CI lint, type checks and tests (runtime + test + dev).
 
 A dependency update must change pyproject.toml and the locks together: these fail when a declared
 dependency is missing from its lock or its pinned version falls outside the declared range, when the

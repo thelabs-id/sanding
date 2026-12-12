@@ -31,7 +31,7 @@ jobs:
       - name: Ruff (the locked version)
         working-directory: apps/server
         run: |
-          pip install --no-deps --require-hashes -r requirements-dev.lock
+          pip install --no-deps --require-hashes --only-binary=:all: -r requirements-dev.lock
           ruff check --output-format github . ../../infrastructure/deployment
       - name: ShellCheck
         run: >
@@ -76,7 +76,7 @@ jobs:
           cache: pip
           cache-dependency-path: apps/server/requirements-dev.lock
       - name: Install (locked versions and hashes)
-        run: pip install --no-deps --require-hashes -r requirements-dev.lock
+        run: pip install --no-deps --require-hashes --only-binary=:all: -r requirements-dev.lock
       - name: Type check (mypy, against the locked dependencies)
         run: mypy
       - name: Migrations upgrade, drift check, downgrade, upgrade
