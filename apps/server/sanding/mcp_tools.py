@@ -23,7 +23,6 @@ from .models import AuditEvent, Memory, Owner, Reminder, Workspace
 from .scheduling import in_quiet_hours, utcnow
 from .timefmt import label
 
-log = logging.getLogger("sanding.mcp_tools")
 TOOL = "sanding_reminders"
 DESCRIPTION = """Get the owner's Sanding reminders: those due now and those coming up in the next 7 days.
 Use when the user asks about their reminders, schedule or what they need to do.
@@ -233,4 +232,7 @@ def serve() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from . import logsafe
+
+    logsafe.install()  # exception text can quote personal data
     serve()

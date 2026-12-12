@@ -311,20 +311,27 @@ def add_trial(session: Session, owner: Owner, workspace_id, language: str, secon
     return trial
 
 
+def _trial_scope(session: Session, owner: Owner) -> tuple:
+    """Trials belong to the owner's personal workspace, the only one the console shows."""
+    from .services import personal_workspace
+
+    return VoiceTrial.owner_id == owner.id, VoiceTrial.workspace_id == personal_workspace(session, owner).id
+
+
 def delete_trial(session: Session, owner: Owner, trial_id) -> bool:
-    return bool(session.execute(delete(VoiceTrial).where(VoiceTrial.id == trial_id, VoiceTrial.owner_id == owner.id)
+    return bool(session.execute(delete(VoiceTrial).where(VoiceTrial.id == trial_id, *_trial_scope(session, owner))
                                 .returning(VoiceTrial.id)).first())
 
 
 def recent_trials(session: Session, owner: Owner, limit: int = 8) -> list[VoiceTrial]:
-    return list(session.scalars(select(VoiceTrial).where(VoiceTrial.owner_id == owner.id)
+    return list(session.scalars(select(VoiceTrial).where(*_trial_scope(session, owner))
                                 .order_by(VoiceTrial.created_at.desc()).limit(limit)))
 
 
 def voice(session: Session, owner: Owner, now: datetime, days: int) -> list[Voice]:
     rows = session.execute(select(VoiceTrial.language, VoiceTrial.seconds, VoiceTrial.reply_ok,
                                   VoiceTrial.feedback_seconds)
-                           .where(VoiceTrial.owner_id == owner.id,
+                           .where(*_trial_scope(session, owner),
                                   VoiceTrial.created_at >= now - timedelta(days=days))).all()
     out = []
     for language in ("en", "id"):

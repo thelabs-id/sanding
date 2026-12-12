@@ -12,6 +12,7 @@ ended=""
 backup_age=""     # seconds, only from a valid UTC stamp in the file name that is not in the future
 source=local      # local: from the VPS backup folder; supplied: a copy brought in, e.g. from offsite
 drilling=0        # a usage error is not a failed drill
+created=0         # set once the drill database container may exist
 name="sanding-restore-drill-$$"
 record() {
   local finished=${ended:-$(date +%s)}
@@ -29,8 +30,14 @@ record() {
 cleanup() {
   status=$?
   ended=${ended:-$(date +%s)}   # the drill's time, not the cleanup's
-  docker rm -f "$name" > /dev/null 2>&1 || true
+  # -v: the restored data lives in an anonymous volume, which must not outlive the drill. Once the
+  # container was created, any removal failure (including Docker itself being down) is reported.
+  if [ "$created" -eq 1 ] && ! docker rm -fv "$name" > /dev/null 2>&1; then
+    echo "ERROR: could not remove the drill database and its restored data; remove it with: docker rm -fv $name" >&2
+    [ "$status" -eq 0 ] && status=4
+  fi
   if [ "$status" -ne 0 ] && [ "$drilling" -eq 1 ]; then record failed || true; fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -50,8 +57,10 @@ expected=$(cut -d' ' -f1 "$dump.sha256")
 actual=$(sha256sum "$dump" | cut -d' ' -f1)
 [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "checksum mismatch for $dump" >&2; exit 1; }
 
-docker run -d --name "$name" -e POSTGRES_PASSWORD=drill -e POSTGRES_USER=sanding -e POSTGRES_DB=sanding \
-  postgres:17-alpine > /dev/null
+# No network at all (the checks below run inside the container) and a password used only by this run.
+created=1   # from here on, cleanup must remove the container (set first: a failed run may still create it)
+docker run -d --name "$name" --network none -e POSTGRES_PASSWORD="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')" \
+  -e POSTGRES_USER=sanding -e POSTGRES_DB=sanding postgres:17-alpine > /dev/null
 # Wait for the final server on TCP: during first-run init a temporary server answers on the socket only.
 for _ in $(seq 1 60); do
   docker exec "$name" psql -h 127.0.0.1 -U sanding -d sanding -Atc 'select 1' > /dev/null 2>&1 && break
