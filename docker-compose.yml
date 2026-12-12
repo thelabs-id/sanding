@@ -74,6 +74,9 @@ services:
     environment:
       # NFR-03: the worker probes the API each tick and records one sample a minute.
       SANDING_API_PROBE_URL: http://api:8000/readyz
+      # Only the console signs sessions and decrypts second-factor secrets.
+      SANDING_SECRET_KEY: ""
+      SANDING_DATA_KEY: ""
     mem_limit: 256m
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -82,6 +85,10 @@ services:
     <<: *app
     command: ["python", "-m", "sanding.mcp_connector"]
     env_file: [/etc/sanding/app.env, /etc/sanding/mcp.env]
+    environment:
+      # The vendor-facing process never holds the console's signing or encryption keys.
+      SANDING_SECRET_KEY: ""
+      SANDING_DATA_KEY: ""
     mem_limit: 256m
     depends_on:
       migrate: { condition: service_completed_successfully }

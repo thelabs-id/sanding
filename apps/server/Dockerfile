@@ -15,4 +15,5 @@ RUN pip install --no-deps .
 
 USER sanding
 EXPOSE 8000
-CMD ["uvicorn", "sanding.web.app:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header"]
+# Forwarded client addresses are trusted only from the Docker gateway (the host's Caddy): see web/serve.py.
+CMD ["python", "-m", "sanding.web.serve"]

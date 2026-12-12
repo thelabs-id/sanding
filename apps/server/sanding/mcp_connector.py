@@ -10,6 +10,7 @@ Run: MCP_ENDPOINT=wss://... python -m sanding.mcp_connector
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import random
@@ -17,6 +18,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from urllib.parse import parse_qsl, urlsplit
 
 import websockets
@@ -29,6 +31,7 @@ from .scheduling import utcnow
 log = logging.getLogger("sanding.mcp_connector")
 MAX_LINE = 1024 * 1024
 MAX_BACKOFF = 300
+HEALTHY_SESSION_SECONDS = 300  # a session this long resets the reconnect backoff
 HEARTBEAT_SECONDS = 60
 child_log = logging.getLogger("sanding.mcp_tools.stderr")
 
@@ -103,11 +106,25 @@ def report(connected: bool, generation: int | None = None, **info) -> None:
         log.warning("could not record connector state", exc_info=False)
 
 
+def one_line(message: str | bytes) -> bytes | None:
+    """A frame becomes exactly one stdio record: one parsed JSON-RPC object (or batch) re-serialized
+    on one line. Anything else is dropped, so embedded newlines cannot split or inject records."""
+    try:
+        value = json.loads(message)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(value, dict | list):
+        return None
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+
+
 async def pump_ws_to_child(ws, child):
     async for message in ws:
-        if isinstance(message, bytes):
-            message = message.decode("utf-8")
-        child.stdin.write(message.rstrip("\n").encode() + b"\n")
+        record = one_line(message)
+        if record is None:
+            log.warning("dropped a malformed frame from the access point")  # never its content
+            continue
+        child.stdin.write(record)
         await child.stdin.drain()
 
 
@@ -161,11 +178,14 @@ async def session(endpoint: str, command: list[str], stop: asyncio.Event) -> Non
 async def run(endpoint: str, command: list[str], stop: asyncio.Event) -> None:
     backoff = 1
     while not stop.is_set():
+        started = time.monotonic()
         try:
             await session(endpoint, command, stop)
             if not stop.is_set():
                 log.warning("access point session ended")
-            backoff = 1
+            # Reset only after a sustained session: repeated short sessions must not respawn at once.
+            if time.monotonic() - started >= HEALTHY_SESSION_SECONDS:
+                backoff = 1
         except Exception as error:
             # Never log the error text: it can quote the URL or a vendor-supplied close reason.
             code = getattr(getattr(error, "rcvd", None), "code", None)

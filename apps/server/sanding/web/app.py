@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, text
@@ -34,6 +34,9 @@ mimetypes.add_type("font/woff2", ".woff2")
 templates = Jinja2Templates(directory=HERE / "templates")
 
 
+log = logging.getLogger("sanding.web")
+
+
 class QuietHealthProbes(logging.Filter):
     """Keep successful /healthz and /readyz probes (container healthcheck, worker uptime probe) out of the
     access log; failed probes and every other request are still logged."""
@@ -42,6 +45,8 @@ class QuietHealthProbes(logging.Filter):
         args = record.args
         if isinstance(args, tuple) and len(args) == 5:
             path, status = str(args[2]).split("?", 1)[0], args[4]
+            # Query strings can carry personal data (memory searches): the journal keeps the path only.
+            record.args = (*args[:2], path, *args[3:])
             return not (path in ("/healthz", "/readyz") and status == 200)
         return True
 
@@ -96,6 +101,8 @@ SECURITY_HEADERS = {
 _ip_failures: dict[str, list[float]] = {}
 _ip_lock = threading.Lock()
 IP_WINDOW, IP_LIMIT = 900, 20
+IP_TRACKED_MAX = 10_000
+GRANT_FRESH_SECONDS = 15 * 60  # a new vendor data grant needs a sign-in this recent
 # Argon2 verification is memory-hard; bound how many run at once so a burst cannot exhaust the container.
 _password_checks = threading.BoundedSemaphore(2)
 
@@ -108,6 +115,14 @@ async def headers(request: Request, call_next):
     if request.url.path not in ("/healthz", "/readyz") and not request.url.path.startswith("/static"):
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, error: Exception):
+    """Runs outside the header middleware: a generic page with the same headers, never error details."""
+    log.error("unhandled error on %s %s: %s", request.method, request.url.path, type(error).__name__)
+    return PlainTextResponse("Something went wrong. Try again.", status_code=500,
+                             headers={**SECURITY_HEADERS, "Cache-Control": "no-store"})
 
 
 def db():
@@ -183,6 +198,11 @@ def ip_attempt(ip: str) -> float | None:
     """Count an attempt before checking it, so a burst in flight is limited too. None means throttled."""
     now = time.time()
     with _ip_lock:
+        if len(_ip_failures) > IP_TRACKED_MAX:  # address churn must not grow memory without bound
+            for key in [k for k, stamps in _ip_failures.items() if not stamps or now - stamps[-1] >= IP_WINDOW]:
+                del _ip_failures[key]
+            if len(_ip_failures) > IP_TRACKED_MAX:
+                return None  # still full of live entries: refuse rather than forget throttled addresses
         recent = [t for t in _ip_failures.get(ip, []) if now - t < IP_WINDOW]
         if len(recent) >= IP_LIMIT:
             _ip_failures[ip] = recent
@@ -228,7 +248,8 @@ def readyz(session=Depends(db)):
 
 @app.get("/login", response_class=HTMLResponse)
 def login_form(request: Request):
-    request.session.pop("owner_id", None)
+    if request.session.get("owner_id"):  # read-only: signing out is a CSRF-protected POST
+        return back("/")
     return page(request, "login.html")
 
 
@@ -252,8 +273,10 @@ def login(request: Request, username: str = Form(""), password: str = Form(""), 
     finally:
         _password_checks.release()
     if not ok or owner is None:  # verify_password never accepts a missing owner
+        # A wrong password never counts towards the account lock: anyone who knows the username could
+        # otherwise keep the only owner locked out. Guessing is bounded by the per-address throttle,
+        # Argon2 and the 12-character minimum, and a correct password still needs the second factor.
         if owner:
-            security.record_failure(owner)
             services.audit(session, actor="owner", action="auth.password", outcome="denied", owner_id=owner.id)
         return page(request, "login.html", error="Incorrect username or password, or the account is locked.")
     ip_succeeded(ip, stamp)
@@ -284,8 +307,10 @@ def mfa(request: Request, code: str = Form(""), csrf: str = Form(""), session=De
     if owner is None or request.session.get("pending_epoch") != owner.session_epoch:
         request.session.clear()  # password changed, MFA reset or signed out everywhere since the password step
         return back("/login")
-    if security.is_locked(owner) or not security.verify_totp(owner, code):
-        security.record_failure(owner)
+    locked = security.is_locked(owner)
+    if locked or not security.verify_totp(owner, code):
+        if not locked:  # attempts while locked neither count nor extend the lock
+            security.record_failure(owner)
         services.audit(session, actor="owner", action="auth.mfa", outcome="denied", owner_id=owner.id)
         return page(request, "mfa.html", error="That code is not valid. Use a new code from your authenticator.")
     ip_succeeded(ip, stamp)
@@ -474,6 +499,14 @@ def save_settings(request: Request, timezone: str = Form(""), quiet_start: str =
         flash(request, f"Settings not saved: {error}", "error")
         return back("/settings")
     access, memory_access = robot_reminder_access == "on", robot_memory_access == "on"
+    # Lock and re-read the owner, so a withdrawal saved meanwhile is seen instead of a stale approval.
+    services.lock_owner(session, owner)
+    session.refresh(owner)
+    granting = (access and not owner.robot_access_approved_at) or (memory_access and not owner.robot_memory_approved_at)
+    if granting and time.time() - request.session.get("auth_at", 0) > GRANT_FRESH_SECONDS:
+        flash(request, "Settings not saved: sharing data with the vendor needs a recent sign-in. Sign out, sign in "
+                       "again and turn it on within 15 minutes.", "error")
+        return back("/settings")
     if (access and not owner.robot_access_approved_at and robot_terms_reviewed != "on") or (
             memory_access and not owner.robot_memory_approved_at and robot_memory_terms_reviewed != "on"):
         flash(request, "Settings not saved: confirm that you reviewed the vendor's data terms before turning on "

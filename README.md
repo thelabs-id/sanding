@@ -90,8 +90,9 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
 ### Built and tested
 
 - **Owner console.** FastAPI and server-rendered pages, in light and dark.
-  Password plus TOTP sign-in, set up from a QR code. Lockout after five failed
-  steps, per-address rate limits, and an audit log. Signing out, changing the
+  Password plus TOTP sign-in, set up from a QR code. Lockout after five wrong
+  codes (wrong passwords alone never lock the owner out), per-address rate
+  limits, and an audit log. Signing out, changing the
   password or resetting MFA ends every session.
 - **Durable reminders.** The VPS worker is the only scheduler. Each due
   occurrence gets a stable ID and is recorded exactly once, with the robot
@@ -267,6 +268,7 @@ CI runs these checks on every pull request; see
 | [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) | How the R1 gate measurements are taken and what they cover |
 | [docs/DEVICE-PROTOCOL.md](docs/DEVICE-PROTOCOL.md) | Device protocol for the direct route |
 | [docs/SECURITY.md](docs/SECURITY.md) | Trust boundaries and threat register |
+| [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) | R1 security review: verified controls, findings and their status |
 | [docs/adr/](docs/adr) | Architecture decision records |
 
 ## License
