@@ -1331,3 +1331,79 @@ def test_revocation_during_connect_blocks_request_send_and_db_error_finalizes(se
     assert (res.outcome, res.reason) == ("error", "provider_unavailable")
     session.expire_all()
     assert session.scalars(select(CapabilityExecution).where(CapabilityExecution.outcome == "pending")).all() == []
+
+
+def test_weather_location_preset_options_and_auto_fill(session):
+    """Location uses preset options with zero-JS coordinate auto-fill and Lat/Long on the same row."""
+    owner = make_owner(session)
+    ws = services.personal_workspace(session, owner)
+    client = TestClient(app, base_url="https://testserver")
+    login(client)
+
+    page = client.get("/capabilities")
+    assert page.status_code == 200
+    assert "script-src 'none'" in page.headers["Content-Security-Policy"]
+    assert '<select name="location">' in page.text
+    assert '<optgroup label="Indonesia">' in page.text
+    assert '<optgroup label="International">' in page.text
+    assert '<div class="coords-row">' in page.text
+    assert 'value="-6.2088"' in page.text and 'value="106.8456"' in page.text
+
+    # Clicking "Fill coordinates" previews preset coordinates and preserves draft selections without saving.
+    filled = client.post("/capabilities/weather.forecast/grant", data={
+        "csrf": csrf_of(page), "action": "fill", "enabled": "on", "grant_level": "L1",
+        "max_calls_per_hour": "25", "providers": ["open-meteo", "met-no"],
+        "location": "Yogyakarta", "latitude": "-6.2088", "longitude": "106.8456",
+        "terms_reviewed": "on",
+    })
+    assert filled.status_code == 200
+    assert "Filled coordinates for Yogyakarta (-7.7956, 110.3695)." in filled.text
+    assert 'value="-7.7956"' in filled.text and 'value="110.3695"' in filled.text
+    assert 'value="25"' in filled.text
+    session.expire_all()
+    assert capabilities.get_grant(session, owner, ws, capabilities.WEATHER) is None
+
+    # Saving directly with a preset city auto-fills its coordinates even if stale lat/lon were submitted.
+    saved = client.post("/capabilities/weather.forecast/grant", data={
+        "csrf": csrf_of(filled), "action": "save", "enabled": "on", "grant_level": "L1",
+        "max_calls_per_hour": "25", "providers": ["open-meteo"],
+        "location": "Singapore", "latitude": "-6.2088", "longitude": "106.8456",
+        "terms_reviewed": "on",
+    })
+    assert saved.status_code == 200
+    assert "Saved grant for Local weather forecast." in saved.text
+    assert 'value="1.3521"' in saved.text and 'value="103.8198"' in saved.text
+    session.expire_all()
+    grant = capabilities.get_grant(session, owner, ws, capabilities.WEATHER)
+    assert grant is not None
+    assert grant.config == {"location": "Singapore", "latitude": 1.3521, "longitude": 103.8198}
+
+    # Custom location mode reveals the custom name input and persists arbitrary coordinates.
+    custom_fill = client.post("/capabilities/weather.forecast/grant", data={
+        "csrf": csrf_of(saved), "action": "fill", "enabled": "on", "grant_level": "L1",
+        "max_calls_per_hour": "25", "providers": ["open-meteo"],
+        "location": weather.CUSTOM_LOCATION_VALUE, "latitude": "-8.6478", "longitude": "115.1385",
+    })
+    assert custom_fill.status_code == 200
+    assert 'name="custom_location"' in custom_fill.text
+    assert 'value="-8.6478"' in custom_fill.text and 'value="115.1385"' in custom_fill.text
+
+    custom_save = client.post("/capabilities/weather.forecast/grant", data={
+        "csrf": csrf_of(custom_fill), "action": "save", "enabled": "on", "grant_level": "L1",
+        "max_calls_per_hour": "25", "providers": ["open-meteo"],
+        "location": weather.CUSTOM_LOCATION_VALUE, "custom_location": "Canggu",
+        "latitude": "-8.6478", "longitude": "115.1385", "terms_reviewed": "on",
+    })
+    assert custom_save.status_code == 200
+    assert "Saved grant for Local weather forecast." in custom_save.text
+    assert 'name="custom_location"' in custom_save.text and 'value="Canggu"' in custom_save.text
+    session.expire_all()
+    grant = capabilities.get_grant(session, owner, ws, capabilities.WEATHER)
+    assert grant is not None
+    assert grant.config == {"location": "Canggu", "latitude": -8.6478, "longitude": 115.1385}
+
+    # Fill action enforces CSRF just like save.
+    bad_csrf = client.post("/capabilities/weather.forecast/grant", data={
+        "csrf": "wrong", "action": "fill", "location": "Bandung",
+    })
+    assert bad_csrf.status_code == 403

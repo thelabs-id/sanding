@@ -30,8 +30,74 @@ READ_CHUNK_BYTES = 8192
 MAX_IN_FLIGHT_FETCHES = 8  # bounds background worker threads if DNS stalls repeatedly
 USER_AGENT = "sanding/0.2 (+https://thelabs.id)"
 PROVIDERS = ("open-meteo", "met-no")
+CUSTOM_LOCATION_VALUE = "__custom__"
 _TLS_CONTEXT = ssl.create_default_context()
 _FETCH_SLOTS = threading.BoundedSemaphore(MAX_IN_FLIGHT_FETCHES)
+
+
+@dataclass(frozen=True)
+class LocationPreset:
+    name: str
+    latitude: float
+    longitude: float
+    group: str
+
+
+LOCATION_PRESETS: tuple[LocationPreset, ...] = (
+    # Indonesia
+    LocationPreset("Jakarta", -6.2088, 106.8456, "Indonesia"),
+    LocationPreset("Bandung", -6.9175, 107.6191, "Indonesia"),
+    LocationPreset("Surabaya", -7.2575, 112.7521, "Indonesia"),
+    LocationPreset("Yogyakarta", -7.7956, 110.3695, "Indonesia"),
+    LocationPreset("Denpasar", -8.6705, 115.2126, "Indonesia"),
+    LocationPreset("Medan", 3.5952, 98.6722, "Indonesia"),
+    LocationPreset("Makassar", -5.1477, 119.4327, "Indonesia"),
+    LocationPreset("Semarang", -6.9667, 110.4167, "Indonesia"),
+    LocationPreset("Bogor", -6.5971, 106.8060, "Indonesia"),
+    LocationPreset("Tangerang", -6.1783, 106.6319, "Indonesia"),
+    LocationPreset("Depok", -6.4025, 106.7942, "Indonesia"),
+    LocationPreset("Bekasi", -6.2383, 106.9756, "Indonesia"),
+    LocationPreset("Palembang", -2.9761, 104.7754, "Indonesia"),
+    LocationPreset("Balikpapan", -1.2379, 116.8529, "Indonesia"),
+    LocationPreset("Manado", 1.4748, 124.8421, "Indonesia"),
+    # International
+    LocationPreset("Singapore", 1.3521, 103.8198, "International"),
+    LocationPreset("Kuala Lumpur", 3.1390, 101.6869, "International"),
+    LocationPreset("Tokyo", 35.6762, 139.6503, "International"),
+    LocationPreset("Sydney", -33.8688, 151.2093, "International"),
+    LocationPreset("London", 51.5074, -0.1278, "International"),
+    LocationPreset("New York", 40.7128, -74.0060, "International"),
+)
+PRESET_BY_NAME: dict[str, LocationPreset] = {p.name: p for p in LOCATION_PRESETS}
+PRESET_GROUPS: tuple[tuple[str, tuple[LocationPreset, ...]], ...] = (
+    ("Indonesia", tuple(p for p in LOCATION_PRESETS if p.group == "Indonesia")),
+    ("International", tuple(p for p in LOCATION_PRESETS if p.group == "International")),
+)
+
+
+def match_preset(location: str, latitude: Any, longitude: Any) -> LocationPreset | None:
+    preset = PRESET_BY_NAME.get(location.strip())
+    if preset is None:
+        return None
+    try:
+        lat = round(float(latitude), 4)
+        lon = round(float(longitude), 4)
+    except (TypeError, ValueError):
+        return None
+    if lat == preset.latitude and lon == preset.longitude:
+        return preset
+    return None
+
+
+def resolve_location_config(location: str, custom_location: str, latitude: str, longitude: str) -> dict[str, object]:
+    """Resolve preset city selection to its exact coordinates, or pass through custom inputs."""
+    loc = location.strip()
+    preset = PRESET_BY_NAME.get(loc)
+    if preset is not None:
+        return {"location": preset.name, "latitude": preset.latitude, "longitude": preset.longitude}
+    if loc == CUSTOM_LOCATION_VALUE:
+        return {"location": custom_location.strip() or "Custom", "latitude": latitude, "longitude": longitude}
+    return {"location": loc, "latitude": latitude, "longitude": longitude}
 
 # WMO Weather interpretation codes (Open-Meteo).
 WMO_CODES: dict[int, str] = {

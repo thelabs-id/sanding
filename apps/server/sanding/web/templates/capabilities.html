@@ -14,8 +14,11 @@
   <div class="settings">
   {% for spec in specs %}
     {% set grant = grants.get(spec.name) %}
-    {% set active_providers = grant.allowed_providers if grant else spec.default_providers %}
-    {% set cfg = grant.config if grant else spec.default_config %}
+    {% set is_weather = spec.name == 'weather.forecast' %}
+    {% set active_providers = weather_ui.providers if is_weather else (grant.allowed_providers if grant else spec.default_providers) %}
+    {% set form_enabled = weather_ui.enabled if is_weather else (grant and grant.enabled) %}
+    {% set form_level = weather_ui.grant_level if is_weather else (grant.grant_level if grant else spec.min_execute_level) %}
+    {% set form_limit = weather_ui.max_calls_per_hour if is_weather else (grant.max_calls_per_hour if grant else spec.default_max_calls_per_hour) %}
     <section class="setting" id="cap-{{ spec.name|replace('.', '-') }}">
       <div>
         <h2>{{ spec.title }}</h2>
@@ -33,7 +36,7 @@
             <span>Enable {{ spec.title }}
               <span class="hint">Scope: {{ workspace.kind }}. Turning off withdraws the approval immediately.</span>
             </span>
-            <input type="checkbox" class="switch" name="enabled" {% if grant and grant.enabled %}checked{% endif %}>
+            <input type="checkbox" class="switch" name="enabled" {% if form_enabled %}checked{% endif %}>
           </label>
 
           <div class="form-row">
@@ -41,13 +44,13 @@
               <select name="grant_level">
                 {% for lvl in levels %}
                   {% if level_rank[lvl] <= level_rank[spec.max_grant_level] %}
-                  <option value="{{ lvl }}" {% if (grant and grant.grant_level == lvl) or (not grant and lvl == spec.min_execute_level) %}selected{% endif %}>{{ level_labels[lvl] }}</option>
+                  <option value="{{ lvl }}" {% if form_level == lvl %}selected{% endif %}>{{ level_labels[lvl] }}</option>
                   {% endif %}
                 {% endfor %}
               </select>
             </label>
             <label>Max calls / hour
-              <input type="number" name="max_calls_per_hour" min="1" max="1000" required value="{{ grant.max_calls_per_hour if grant else spec.default_max_calls_per_hour }}">
+              <input type="number" name="max_calls_per_hour" min="1" max="1000" required value="{{ form_limit }}">
             </label>
           </div>
 
@@ -63,16 +66,31 @@
           </fieldset>
           {% endif %}
 
-          {% if spec.name == 'weather.forecast' %}
-          <div class="form-row">
-            <label>Location name
-              <input name="location" maxlength="80" required value="{{ cfg.get('location', 'Jakarta') }}">
-            </label>
+          {% if is_weather %}
+          <label>Location name
+            <select name="location">
+              {% for group_name, presets in weather_preset_groups %}
+              <optgroup label="{{ group_name }}">
+                {% for p in presets %}
+                <option value="{{ p.name }}" {% if weather_ui.selected_location == p.name %}selected{% endif %}>{{ p.name }}</option>
+                {% endfor %}
+              </optgroup>
+              {% endfor %}
+              <option value="{{ weather_custom_value }}" {% if weather_ui.selected_location == weather_custom_value %}selected{% endif %}>Custom location…</option>
+            </select>
+            <span class="hint">Select a city and click Fill coordinates to preview Lat &amp; Long, or Save grant to auto-fill and save. Choose Custom location to enter your own.</span>
+          </label>
+          {% if weather_ui.selected_location == weather_custom_value %}
+          <label>Custom location name
+            <input name="custom_location" maxlength="80" required value="{{ weather_ui.custom_location }}" placeholder="e.g. Canggu">
+          </label>
+          {% endif %}
+          <div class="coords-row">
             <label>Latitude
-              <input name="latitude" type="number" step="0.0001" min="-90" max="90" required value="{{ cfg.get('latitude', -6.2088) }}">
+              <input name="latitude" type="number" step="0.0001" min="-90" max="90" required value="{{ weather_ui.latitude }}">
             </label>
             <label>Longitude
-              <input name="longitude" type="number" step="0.0001" min="-180" max="180" required value="{{ cfg.get('longitude', 106.8456) }}">
+              <input name="longitude" type="number" step="0.0001" min="-180" max="180" required value="{{ weather_ui.longitude }}">
             </label>
           </div>
           {% endif %}
@@ -83,13 +101,16 @@
           {% if spec.requires_external_terms %}
           <div class="callout">
             <p>{% if grant and grant.approved_at %}Adding a new external weather provider also requires confirming terms and a recent sign-in.{% else %}Enabling this capability sends your configured coordinates to the selected public weather provider(s) and lets the robot share the forecast when asked. No external account or login is required.{% endif %}</p>
-            <label class="check"><input type="checkbox" name="terms_reviewed">
+            <label class="check"><input type="checkbox" name="terms_reviewed" {% if is_weather and weather_ui.terms_reviewed %}checked{% endif %}>
               <span>I approve sharing my configured location with the selected weather provider(s).</span></label>
           </div>
           {% endif %}
 
           <div class="actions">
-            <button>Save grant</button>
+            <button type="submit" name="action" value="save">Save grant</button>
+            {% if is_weather %}
+            <button type="submit" name="action" value="fill" class="quiet" formnovalidate>Fill coordinates</button>
+            {% endif %}
           </div>
         </form>
 

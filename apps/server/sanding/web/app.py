@@ -22,7 +22,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
-from .. import capabilities, logsafe, measures, memory, security, services
+from .. import capabilities, logsafe, measures, memory, security, services, weather
 from ..config import settings
 from ..db import session_factory
 from ..models import Heartbeat, Owner
@@ -683,6 +683,62 @@ def _verify_session_locked(request: Request, session: Session, owner: Owner) -> 
         raise LoginRequired()
 
 
+def _safe_float(raw: str, lo: float, hi: float) -> float | None:
+    try:
+        val = float(raw.strip())
+    except (AttributeError, ValueError):
+        return None
+    if not (lo <= val <= hi):
+        return None
+    return round(val, 4)
+
+
+def _weather_ui_state(grant: capabilities.CapabilityGrant | None, draft: object) -> dict[str, object]:
+    spec = capabilities.REGISTRY[capabilities.WEATHER]
+    cfg = dict(grant.config) if grant and grant.config else dict(spec.default_config)
+    saved_loc = str(cfg.get("location", spec.default_config["location"]))
+    saved_lat = cfg.get("latitude", spec.default_config["latitude"])
+    saved_lon = cfg.get("longitude", spec.default_config["longitude"])
+    matched = weather.match_preset(saved_loc, saved_lat, saved_lon)
+    state: dict[str, object] = {
+        "enabled": bool(grant and grant.enabled),
+        "grant_level": grant.grant_level if grant else spec.min_execute_level,
+        "max_calls_per_hour": grant.max_calls_per_hour if grant else spec.default_max_calls_per_hour,
+        "providers": list(grant.allowed_providers) if grant else list(spec.default_providers),
+        "terms_reviewed": False,
+        "selected_location": matched.name if matched else weather.CUSTOM_LOCATION_VALUE,
+        "custom_location": "" if matched else saved_loc,
+        "latitude": matched.latitude if matched else saved_lat,
+        "longitude": matched.longitude if matched else saved_lon,
+    }
+    if isinstance(draft, dict):
+        if "enabled" in draft:
+            state["enabled"] = bool(draft["enabled"])
+        if draft.get("grant_level") in capabilities.LEVEL_RANK:
+            state["grant_level"] = str(draft["grant_level"])
+        if isinstance(draft.get("max_calls_per_hour"), int) and 1 <= draft["max_calls_per_hour"] <= 1000:
+            state["max_calls_per_hour"] = draft["max_calls_per_hour"]
+        if isinstance(draft.get("providers"), list):
+            state["providers"] = [p for p in draft["providers"] if p in spec.available_providers]
+        if "terms_reviewed" in draft:
+            state["terms_reviewed"] = bool(draft["terms_reviewed"])
+        draft_loc = str(draft.get("location", ""))
+        preset = weather.PRESET_BY_NAME.get(draft_loc)
+        if preset is not None:
+            state["selected_location"] = preset.name
+            state["custom_location"] = ""
+            state["latitude"] = preset.latitude
+            state["longitude"] = preset.longitude
+        elif draft_loc == weather.CUSTOM_LOCATION_VALUE:
+            state["selected_location"] = weather.CUSTOM_LOCATION_VALUE
+            state["custom_location"] = str(draft.get("custom_location", state["custom_location"]))[:80]
+            if isinstance(draft.get("latitude"), (int, float)):
+                state["latitude"] = draft["latitude"]
+            if isinstance(draft.get("longitude"), (int, float)):
+                state["longitude"] = draft["longitude"]
+    return state
+
+
 @app.get("/capabilities", response_class=HTMLResponse)
 def capabilities_page(request: Request, owner=Depends(current_owner), session=Depends(db)):
     workspace = services.personal_workspace(session, owner)
@@ -690,10 +746,14 @@ def capabilities_page(request: Request, owner=Depends(current_owner), session=De
     specs = list(capabilities.REGISTRY.values())
     approvals = capabilities.list_approvals(session, owner, workspace)
     executions = capabilities.recent_executions(session, owner, workspace)
+    weather_draft = request.session.pop("weather_draft", None)
+    weather_ui = _weather_ui_state(grants.get(capabilities.WEATHER), weather_draft)
     return page(
         request, "capabilities.html", owner=owner, workspace=workspace, specs=specs, grants=grants,
         approvals=approvals, executions=executions, levels=capabilities.GRANT_LEVELS,
         level_labels=capabilities.LEVEL_LABELS, level_rank=capabilities.LEVEL_RANK,
+        weather_ui=weather_ui, weather_preset_groups=weather.PRESET_GROUPS,
+        weather_custom_value=weather.CUSTOM_LOCATION_VALUE,
     )
 
 
@@ -701,7 +761,8 @@ def capabilities_page(request: Request, owner=Depends(current_owner), session=De
 def capability_grant_save(
     request: Request, capability: str, enabled: str = Form(""), grant_level: str = Form("L0"),
     providers: list[str] = Form([]), max_calls_per_hour: str = Form(""), location: str = Form(""),
-    latitude: str = Form(""), longitude: str = Form(""), terms_reviewed: str = Form(""), csrf: str = Form(""),
+    custom_location: str = Form(""), latitude: str = Form(""), longitude: str = Form(""),
+    terms_reviewed: str = Form(""), action: str = Form("save"), csrf: str = Form(""),
     owner=Depends(current_owner), session=Depends(db),
 ):
     check_csrf(request, csrf)
@@ -710,10 +771,43 @@ def capability_grant_save(
         raise HTTPException(404, "Capability not found.")
     workspace = services.personal_workspace(session, owner)
     _verify_session_locked(request, session, owner)
+    if action == "fill" and capability == capabilities.WEATHER:
+        loc = location.strip()
+        preset = weather.PRESET_BY_NAME.get(loc)
+        draft: dict[str, object] = {
+            "enabled": enabled == "on",
+            "grant_level": grant_level.strip() if grant_level.strip() in capabilities.LEVEL_RANK else spec.min_execute_level,
+            "providers": [p for p in providers if p in spec.available_providers],
+            "terms_reviewed": terms_reviewed == "on",
+        }
+        try:
+            parsed_limit = int(max_calls_per_hour.strip())
+            if 1 <= parsed_limit <= 1000:
+                draft["max_calls_per_hour"] = parsed_limit
+        except ValueError:
+            pass
+        if preset is not None:
+            draft["location"] = preset.name
+            flash(request, f"Filled coordinates for {preset.name} ({preset.latitude}, {preset.longitude}). "
+                           "Click Save grant to apply.")
+        else:
+            draft["location"] = weather.CUSTOM_LOCATION_VALUE
+            draft["custom_location"] = custom_location.strip()[:80]
+            lat_val = _safe_float(latitude, -90.0, 90.0)
+            lon_val = _safe_float(longitude, -180.0, 180.0)
+            if lat_val is not None:
+                draft["latitude"] = lat_val
+            if lon_val is not None:
+                draft["longitude"] = lon_val
+            flash(request, "Enter your custom location name and coordinates, then click Save grant.")
+        request.session["weather_draft"] = draft
+        return back("/capabilities#cap-weather-forecast")
+
+    request.session.pop("weather_draft", None)
     is_enabled = enabled == "on"
     config: dict[str, object] = {}
     if capability == capabilities.WEATHER:
-        config = {"location": location, "latitude": latitude, "longitude": longitude}
+        config = weather.resolve_location_config(location, custom_location, latitude, longitude)
     try:
         max_calls = int(max_calls_per_hour.strip() or spec.default_max_calls_per_hour) if is_enabled else None
         capabilities.save_grant(
