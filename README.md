@@ -226,9 +226,11 @@ in `_test`:
 ```sh
 cd apps/server
 python -m venv .venv && . .venv/bin/activate
-pip install -e ".[test]"
+# The locks target the image and CI: CPython 3.13 on x86-64 Linux. Elsewhere, use the test image.
+pip install --no-deps --require-hashes --only-binary=:all: -r requirements-dev.lock
+export PYTHONPATH=$PWD                                            # the app runs from source, as in the image
 SANDING_TEST_DATABASE_URL=postgresql+psycopg://sanding:sanding@localhost:5432/sanding_test pytest
-pip install -e ".[dev]" && ruff check . && mypy   # the same lint and type check CI runs
+ruff check . && mypy                                              # the same lint and type check CI runs
 ```
 
 CI runs these checks on every pull request; see

@@ -25,3 +25,5 @@ Use factory XiaoZhi voice for the R1 pilot. Sanding capabilities reach the robot
 - Preferences reach the vendor under a separate approval (Settings → Robot memory). The robot can look up confirmed, non-private preferences and suggest new ones. Suggestions stay unused until the owner confirms them in the console (MEMORY.md, R1 implementation).
 - Tool descriptions are part of the contract. They must state when values change, or the vendor agent may reuse stale answers.
 - The `MCP_ENDPOINT` URL is a credential. Keep it only in the VPS service environment, and document its rotation and revocation behavior.
+
+**Update 2026-12-12:** the direct VPS bench is no longer publicly reachable. Its Caddy route (`/xiaozhi/*`) was removed and the `sanding-bridge` and `sanding-voice` services were stopped and disabled ([SECURITY-REVIEW.md](../SECURITY-REVIEW.md) #5). Its code and unit files remain on the VPS, so it can be restored for a comparison by re-adding the route and starting the services.

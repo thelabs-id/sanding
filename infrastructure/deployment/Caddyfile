@@ -4,18 +4,16 @@
 
 sanding.thelabs.id {
 	encode zstd gzip
+	# The console's largest form field is a 2,000-character note (SECURITY-REVIEW #9).
+	request_body {
+		max_size 64KB
+	}
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		-Server
 	}
 
-	# R0 direct voice bench, kept for comparison (ADR 0001).
-	handle /xiaozhi/* {
-		reverse_proxy 127.0.0.1:8765
-	}
-
-	# R1 console and API.
-	handle {
-		reverse_proxy 127.0.0.1:8000
-	}
+	# R1 console and API. The R0 direct voice bench route (/xiaozhi/*) was removed
+	# (SECURITY-REVIEW #5); the factory route needs no inbound robot traffic.
+	reverse_proxy 127.0.0.1:8000
 }

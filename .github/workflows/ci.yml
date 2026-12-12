@@ -28,10 +28,10 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "${{ env.PYTHON_VERSION }}" }
-      - name: Ruff
+      - name: Ruff (the locked version)
         working-directory: apps/server
         run: |
-          pip install ruff==0.17.7
+          pip install --no-deps --require-hashes --only-binary=:all: -r requirements-dev.lock
           ruff check --output-format github . ../../infrastructure/deployment
       - name: ShellCheck
         run: >
@@ -50,7 +50,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
         env:
           POSTGRES_USER: sanding
           POSTGRES_PASSWORD: ci-only
@@ -65,6 +65,8 @@ jobs:
     env:
       # Tests set their own fake keys in conftest.py; migrations need none.
       BASE_URL: postgresql+psycopg://sanding:ci-only@127.0.0.1:5432
+      # The application runs from its source directory, as in the image (not installed).
+      PYTHONPATH: ${{ github.workspace }}/apps/server
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -72,15 +74,12 @@ jobs:
         with:
           python-version: "${{ env.PYTHON_VERSION }}"
           cache: pip
-          cache-dependency-path: apps/server/requirements.lock
-      - name: Install (locked versions)
+          cache-dependency-path: apps/server/requirements-dev.lock
+      - name: Install (locked versions and hashes)
         run: |
-          pip install --no-deps -r requirements.lock
-          pip install --no-deps .
+          pip install --no-deps --require-hashes --only-binary=:all: -r requirements-dev.lock
       - name: Type check (mypy, against the locked dependencies)
-        run: |
-          pip install -c requirements.lock mypy==2.4.1 types-qrcode==8.2.0.20261205
-          mypy
+        run: mypy
       - name: Migrations upgrade, drift check, downgrade, upgrade
         run: |
           python -c "import psycopg; c = psycopg.connect('postgresql://sanding:ci-only@127.0.0.1:5432/sanding_test', autocommit=True); c.execute('CREATE DATABASE sanding_migrations')"
@@ -105,6 +104,10 @@ jobs:
         run: docker build -t sanding-server:ci apps/server
       - name: Smoke test
         run: docker run --rm sanding-server:ci python -m sanding.cli --help
+      - name: No tests or test packages in the production image
+        run: docker run --rm sanding-server:ci sh -c '! test -e /app/tests && ! python -c "import pytest" 2>/dev/null'
+      - name: Test image builds
+        run: docker build --target test -t sanding-server:ci-test apps/server
 
   security:
     name: Secrets and dependencies
@@ -125,4 +128,4 @@ jobs:
       - name: pip-audit (locked dependencies)
         run: |
           pip install pip-audit==2.10.1
-          pip-audit --strict --no-deps --disable-pip -r apps/server/requirements.lock
+          pip-audit --strict --no-deps --disable-pip --require-hashes -r apps/server/requirements-dev.lock
