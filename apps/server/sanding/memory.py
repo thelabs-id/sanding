@@ -287,6 +287,7 @@ def update_memory(session: Session, owner: Owner, memory_id, text: str, robot_vi
     """An owner correction: replaces the text in place (no copy of the old text is kept) and counts as review.
     expected_version is the version the form showed; a different one means a stale form."""
     text = clean_text(text)
+    lock_owner(session, owner)  # before the memory: serializes the duplicate check with saves and robot suggestions
     memory = get_memory(session, owner, memory_id, lock=True)
     if expected_version is not None and expected_version != memory.version:
         raise Conflict("This preference changed in another window. Reload it and make your change again.")

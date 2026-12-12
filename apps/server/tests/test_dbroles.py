@@ -92,11 +92,18 @@ def test_the_robot_role_sees_only_what_the_owner_allowed(session):
     memory.create_memory(session, other, "Other owner's preference")
     session.commit()
 
+    with admin_engine.begin() as conn:  # one due occurrence for each reminder
+        conn.execute(text("""INSERT INTO reminder_occurrences (id, reminder_id, owner_id, workspace_id, scheduled_at,
+                                 recorded_at, expires_at, state, in_quiet_hours, dispatch_state, playback_state)
+                             SELECT gen_random_uuid(), id, owner_id, workspace_id, now(), now(), now() + interval '1 hour',
+                                    'due', false, 'none', 'none' FROM reminders"""))
+        visible_occurrence = conn.execute(text("SELECT o.id::text FROM reminder_occurrences o JOIN reminders r "
+                                               "ON r.id = o.reminder_id WHERE r.title = 'Take vitamins'")).scalars().all()
+        assert conn.execute(text("SELECT count(*) FROM reminder_occurrences")).scalar() == 3
+
     assert tools_sees("SELECT title FROM reminders") == ["Take vitamins"]
     assert tools_sees("SELECT text FROM memories") == ["I take my coffee without sugar"]
-    assert len(tools_sees("SELECT id FROM reminder_occurrences")) == len(
-        session.execute(text("SELECT id FROM reminder_occurrences o WHERE EXISTS (SELECT 1 FROM reminders r "
-                             "WHERE r.id = o.reminder_id AND r.title = 'Take vitamins')")).all())
+    assert tools_sees("SELECT id::text FROM reminder_occurrences") == visible_occurrence
 
     # Turning consent off hides the data at once, whatever the query.
     owner.robot_reminder_access = False
@@ -109,16 +116,17 @@ def test_the_robot_role_sees_only_what_the_owner_allowed(session):
 
 def suggest(owner_id, text_, role=dbroles.TOOLS):
     with role_engine(role).begin() as conn:
-        return conn.execute(text("SELECT public.sanding_robot_suggest(:o, :t, '{}'::jsonb)"), {"o": owner_id, "t": text_}).scalar()
+        return conn.execute(text("SELECT public.sanding_robot_suggest(:o, :t)"), {"o": owner_id, "t": text_}).scalar()
 
 
 def test_the_suggestion_function_files_candidates_and_bounds_guesses(session):
     owner = with_data(session)
     memory.create_memory(session, owner, "My doctor is on Thursdays", robot_visible=False)
     session.commit()
-    assert suggest(owner.id, "I like walking") == "created"
-    assert suggest(owner.id, "i take my coffee without sugar") == "known"
-    assert suggest(owner.id, "my doctor is on thursdays") == "known_hidden"
+    # A new preference and a match the robot may not see get the same answer.
+    assert suggest(owner.id, "I like walking") == "saved"
+    assert suggest(owner.id, "my doctor is on thursdays") == "saved"
+    assert suggest(owner.id, "i take my coffee without sugar") == "known"  # the robot can already read this one
     assert suggest(owner.id, "x" * 281) == "invalid"
     assert suggest(owner.id, "bell\x07") == "invalid"
     session.expire_all()
@@ -126,7 +134,7 @@ def test_the_suggestion_function_files_candidates_and_bounds_guesses(session):
     assert (created.status, created.source_type, created.review_reason) == ("candidate", "robot", "robot")
     # Every accepted call counts, whatever it matched; the allowance then refuses every guess.
     for i in range(dbroles.SUGGEST_PER_DAY - 3):
-        assert suggest(owner.id, f"Guess number {i}") == "created"
+        assert suggest(owner.id, f"Guess number {i}") == "saved"
     assert suggest(owner.id, "my doctor is on thursdays") == "limit"
     assert suggest(owner.id, "Something new") == "limit"
 
@@ -163,6 +171,14 @@ TOOLS_REFUSED = [
     "FROM workspaces LIMIT 1",
     "INSERT INTO heartbeats (name, beat_at, info) VALUES ('worker', now(), '{}')",
     "SELECT at, detail FROM audit_events",
+    "SELECT notes FROM reminders",
+    # The allowance is counted only from what the suggestion function writes.
+    "INSERT INTO audit_events (id, actor, action, outcome, target_type, target_id, detail) VALUES "
+    "(gen_random_uuid(), 'robot_tool', 'tool.sanding_remember', 'ok', '', '', '{}')",
+    "INSERT INTO audit_events (id, at, actor, action, outcome, target_type, target_id, detail) VALUES "
+    "(gen_random_uuid(), now() + interval '1 day', 'robot_tool', 'tool.sanding_preferences', 'ok', '', '', '{}')",
+    "INSERT INTO audit_events (id, actor, action, outcome, target_type, target_id, detail) VALUES "
+    "(gen_random_uuid(), 'owner', 'memory.delete', 'ok', '', '', '{}')",
     "INSERT INTO reminders (id) VALUES (gen_random_uuid())",
     "DELETE FROM reminders",
     "SELECT * FROM companion_profiles",

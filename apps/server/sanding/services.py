@@ -241,11 +241,11 @@ def _upcoming_query(owner: Owner, workspace: Workspace, now: datetime, within: t
 
 
 def upcoming(session: Session, owner: Owner, *, within: timedelta = timedelta(days=7), limit: int = 5,
-             now: datetime | None = None, where: tuple = ()) -> list[Reminder]:
+             now: datetime | None = None, where: tuple = (), options: tuple = ()) -> list[Reminder]:
     now = now or utcnow()
     workspace = personal_workspace(session, owner)
     return list(session.scalars(_upcoming_query(owner, workspace, now, within, *where)
-                                .order_by(Reminder.next_due_at).limit(limit)))
+                                .order_by(Reminder.next_due_at).limit(limit).options(*options)))
 
 
 def count_upcoming(session: Session, owner: Owner, *, within: timedelta, now: datetime, where: tuple = ()) -> int:
@@ -261,12 +261,12 @@ def _due_query(owner: Owner, workspace: Workspace, now: datetime, *extra):
 
 
 def due_now(session: Session, owner: Owner, limit: int = 10, now: datetime | None = None,
-            where: tuple = ()) -> list[tuple[ReminderOccurrence, Reminder]]:
+            where: tuple = (), options: tuple = ()) -> list[tuple[ReminderOccurrence, Reminder]]:
     """Occurrences that are due and still current, even if the worker has not expired them yet."""
     now = now or utcnow()
     workspace = personal_workspace(session, owner)
     return list(session.execute(_due_query(owner, workspace, now, *where)
-                                .order_by(ReminderOccurrence.scheduled_at.desc()).limit(limit)).all())
+                                .order_by(ReminderOccurrence.scheduled_at.desc()).limit(limit).options(*options)).all())
 
 
 def count_due(session: Session, owner: Owner, *, now: datetime, where: tuple = ()) -> int:

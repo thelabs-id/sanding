@@ -8,7 +8,6 @@ Runs as a stdio MCP server under sanding.mcp_connector.
 Each call is audited without reminder or memory text, transcripts, arguments or credentials.
 """
 
-import json
 import logging
 import sys
 from datetime import timedelta
@@ -16,7 +15,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy import text as sa_text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from . import memory, services
 from .config import settings
@@ -131,8 +130,8 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
         # so a revocation either commits first or waits; it counts the daily allowance from accepted
         # calls, whatever they matched, so the robot cannot learn whether a guess matched a memory it
         # cannot read; and it audits the accepted call.
-        result = session.scalar(sa_text("SELECT public.sanding_robot_suggest(:owner, :text, CAST(:detail AS jsonb))"),
-                                {"owner": owner.id, "text": cleaned, "detail": json.dumps(fields)})
+        result = session.scalar(sa_text("SELECT public.sanding_robot_suggest(:owner, :text)"),
+                                {"owner": owner.id, "text": cleaned})
         if result == "denied":
             services.audit(session, outcome="denied", reason="access_disabled", **common, **fields)
             return {"available": False, "saved": False,
@@ -140,7 +139,7 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
         if result == "limit":
             services.audit(session, outcome="rejected", reason="daily_limit", **common, **fields)
             return {"saved": False, "message": "Not saved: the robot has suggested enough preferences for today."}
-        if result not in ("created", "known", "known_hidden"):
+        if result not in ("saved", "known"):
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": "Not saved: pass the preference as one short sentence."}
         if result == "known":
@@ -173,8 +172,10 @@ def reminders_for(username: str, fields: dict | list) -> dict:
         speakable = (*visible, Reminder.speak_in_quiet_hours.is_(True)) if quiet else visible
         held_where = (*visible, Reminder.speak_in_quiet_hours.is_(False))
         week = timedelta(days=7)
-        due_items = services.due_now(session, owner, limit=5, now=now, where=speakable)
-        soon_items = services.upcoming(session, owner, within=week, limit=5, now=now, where=speakable)
+        # The robot's database role cannot read notes (dbroles.py), and the robot never needs them.
+        no_notes = (defer(Reminder.notes, raiseload=True),)
+        due_items = services.due_now(session, owner, limit=5, now=now, where=speakable, options=no_notes)
+        soon_items = services.upcoming(session, owner, within=week, limit=5, now=now, where=speakable, options=no_notes)
         held = (services.count_due(session, owner, now=now, where=held_where)
                 + services.count_upcoming(session, owner, within=week, now=now, where=held_where)) if quiet else 0
         due = [{"title": reminder.title, "was_due": label(occurrence.scheduled_at, tz)} for occurrence, reminder in due_items]

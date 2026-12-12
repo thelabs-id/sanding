@@ -15,7 +15,8 @@ Afterwards:
 
 New passwords exist only in the files: PostgreSQL receives SCRAM verifiers, never the passwords, and
 nothing is printed. Both roles change in one transaction. The files are staged first, at mode 0600,
-and replaced only after PostgreSQL accepted the change; if that fails, nothing changes. Running
+and replaced only after PostgreSQL accepted the change; if that fails, nothing changes. Whatever
+state an interrupted run leaves, running the script again sets a fresh pair in both places. Running
 services keep their open connections until `docker compose up -d` restarts them.
 """
 
@@ -74,7 +75,7 @@ def scram_verifier(password, iterations=4096):
 
 def psql(sql):
     return subprocess.run(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", OWNER, "-d", "sanding",
-                           "-v", "ON_ERROR_STOP=1", "--single-transaction", "-qAt"],
+                           "-X", "-v", "ON_ERROR_STOP=1", "-qAt", "-f", "-"],
                           input=sql, text=True, capture_output=True, cwd=COMPOSE_DIR)
 
 
@@ -112,7 +113,9 @@ def main():
     with open(f"{ETC}/.sanding-db-roles.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one run at a time
         present = psql("SELECT count(*) FROM pg_roles WHERE rolname IN ('sanding_app', 'sanding_tools');")
-        if present.returncode != 0 or present.stdout.strip() != "2":
+        if present.returncode != 0:
+            sys.exit("Could not reach PostgreSQL through docker compose in " + COMPOSE_DIR + ": " + present.stderr[:300])
+        if present.stdout.strip() != "2":
             sys.exit("The roles do not exist yet: deploy the release with migration 0006 (docker compose up -d) first.")
 
         # The owner's URL: migrate.env once it exists, otherwise app.env as it stands before the move.
@@ -123,12 +126,14 @@ def main():
 
         staged = [(stage(MIGRATE_ENV, owner_url), MIGRATE_ENV)]
         staged += [(stage(path, with_role(owner_url, role, passwords[role])), path) for role, path in ROLES.items()]
-        done = psql("".join(f"ALTER ROLE {role} LOGIN PASSWORD '{scram_verifier(pw)}';\n"
-                            for role, pw in passwords.items()))
+        # Both roles in one transaction: either both passwords change or neither does.
+        done = psql("BEGIN;\n" + "".join(f"ALTER ROLE {role} LOGIN PASSWORD '{scram_verifier(pw)}';\n"
+                                          for role, pw in passwords.items()) + "COMMIT;\n")
         if done.returncode != 0:
             for new, _ in staged:
                 os.remove(new)
-            sys.exit("PostgreSQL refused the change; no password and no file changed: " + done.stderr[:300])
+            sys.exit("PostgreSQL refused the change; no file changed: " + done.stderr[:300]
+                     + "\nIf the outcome is unclear, run this script again: it sets a fresh pair in both places.")
         # migrate.env first: once app.env names the application role, migrations need their own URL.
         for new, path in staged:
             os.replace(new, path)

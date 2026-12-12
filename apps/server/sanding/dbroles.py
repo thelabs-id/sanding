@@ -33,6 +33,11 @@ SUGGEST_MAX_TEXT = 280
 SUGGEST_PER_DAY = 20
 SUGGEST_ACTION = "tool.sanding_remember"
 
+# Reminder columns the robot tools may read: not the notes, which the robot never reads aloud.
+TOOLS_REMINDER_COLUMNS = ("id", "owner_id", "workspace_id", "title", "timezone", "first_due_at", "anchor_time",
+                          "recurrence", "next_due_at", "status", "speak_in_quiet_hours", "robot_visible",
+                          "schedule_since", "created_at", "updated_at")
+
 # Owner columns the robot tools may read: everything except the two credentials, which the Owner
 # model defers so that ordinary owner queries never select them.
 TOOLS_OWNER_COLUMNS = ("id", "username", "totp_last_step", "timezone", "quiet_start", "quiet_end",
@@ -50,20 +55,23 @@ def _policy(name: str, table: str, rest: str) -> tuple[str, str]:
     return f"DROP POLICY IF EXISTS {name} ON {table}", f"CREATE POLICY {name} ON {table} {rest}"
 
 
-_RLS_TABLES = ("reminders", "reminder_occurrences", "memories", "heartbeats")
+_RLS_TABLES = ("reminders", "reminder_occurrences", "memories", "heartbeats", "audit_events")
 
 _SUGGEST = f"""
-CREATE OR REPLACE FUNCTION public.sanding_robot_suggest(p_owner uuid, p_text text, p_detail jsonb)
+CREATE OR REPLACE FUNCTION public.sanding_robot_suggest(p_owner uuid, p_text text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 -- The robot's only way to write a memory: always a candidate for the owner's review. Returns
--- denied | invalid | limit | created | known | known_hidden. Every accepted call is audited and
--- counts toward the allowance, whatever it matched, so guesses about private memories stay bounded.
+-- denied | invalid | limit | known (already active and robot-visible, so the robot may know) | saved
+-- (a new candidate, or a match the robot may not see: the same answer, so a guess reveals nothing).
+-- Every accepted call is audited and counts toward the allowance, whatever it matched.
 DECLARE
   allowed boolean; ws uuid; used integer;
-  found_id uuid; found_status text; found_visible boolean; result text;
+  found_id uuid; found_status text; found_visible boolean; result text; reason text := 'already_known';
 BEGIN
-  SELECT o.robot_memory_access AND o.robot_memory_approved_at IS NOT NULL INTO allowed
-    FROM public.owners o WHERE o.id = p_owner FOR UPDATE;  -- serializes with revocation and console saves
+  -- A no-op update, not just a row lock: it serializes with revocation and console saves, and a
+  -- concurrent call in a REPEATABLE READ snapshot fails instead of counting from a stale snapshot.
+  UPDATE public.owners o SET updated_at = o.updated_at WHERE o.id = p_owner
+    RETURNING o.robot_memory_access AND o.robot_memory_approved_at IS NOT NULL INTO allowed;
   IF allowed IS NOT TRUE THEN RETURN 'denied'; END IF;
   SELECT w.id INTO ws FROM public.workspaces w WHERE w.owner_id = p_owner AND w.kind = 'personal';
   IF ws IS NULL THEN RETURN 'denied'; END IF;
@@ -76,20 +84,26 @@ BEGIN
   SELECT m.id, m.status, m.robot_visible INTO found_id, found_status, found_visible FROM public.memories m
     WHERE m.owner_id = p_owner AND m.workspace_id = ws AND lower(m.text) = lower(p_text) FOR UPDATE;
   IF found_id IS NULL THEN
-    found_id := gen_random_uuid();
-    INSERT INTO public.memories (id, owner_id, workspace_id, kind, text, source_type, status, review_reason,
-                                 robot_visible, version, revision)
-      VALUES (found_id, p_owner, ws, 'preference', p_text, 'robot', 'candidate', 'robot', true, 1, gen_random_uuid());
-    result := 'created';
+    BEGIN
+      found_id := gen_random_uuid();
+      INSERT INTO public.memories (id, owner_id, workspace_id, kind, text, source_type, status, review_reason,
+                                   robot_visible, version, revision)
+        VALUES (found_id, p_owner, ws, 'preference', p_text, 'robot', 'candidate', 'robot', true, 1,
+                gen_random_uuid());
+      result := 'saved';
+      reason := 'created';
+    EXCEPTION WHEN unique_violation THEN  -- a console edit to the same text committed meanwhile
+      found_id := NULL;
+      result := 'saved';
+    END;
   ELSIF found_status = 'active' AND found_visible THEN
     result := 'known';
   ELSE
-    result := 'known_hidden';
+    result := 'saved';
   END IF;
   INSERT INTO public.audit_events (id, actor, action, outcome, owner_id, workspace_id, target_type, target_id, detail)
-    VALUES (gen_random_uuid(), 'robot_tool', '{SUGGEST_ACTION}', 'ok', p_owner, ws, 'memory', found_id::text,
-            coalesce(p_detail, '{{}}'::jsonb)
-              || jsonb_build_object('reason', CASE result WHEN 'created' THEN 'created' ELSE 'already_known' END));
+    VALUES (gen_random_uuid(), 'robot_tool', '{SUGGEST_ACTION}', 'ok', p_owner, ws, 'memory',
+            coalesce(found_id::text, ''), jsonb_build_object('reason', reason));
   RETURN result;
 END
 $fn$"""
@@ -111,6 +125,11 @@ GRANTS_V1 = (
           END LOOP;
           EXECUTE format('GRANT CONNECT ON DATABASE %I TO {APP}, {TOOLS}', current_database());
         END $$""",
+    # Start from nothing, so the grants below are exactly what each role has, even for a reused role.
+    f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {APP}, {TOOLS}",
+    f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {APP}, {TOOLS}",
+    f"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM {APP}, {TOOLS}",
+    f"REVOKE CREATE ON SCHEMA public FROM {APP}, {TOOLS}",
     "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
     f"GRANT USAGE ON SCHEMA public TO {APP}, {TOOLS}",
     # The application: data, not schema; the audit trail is append-only; the version is read-only.
@@ -130,7 +149,8 @@ GRANTS_V1 = (
     f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO {APP}",
     # The robot tools: columns and tables.
     f"GRANT SELECT ({', '.join(TOOLS_OWNER_COLUMNS)}) ON owners TO {TOOLS}",
-    f"GRANT SELECT ON workspaces, reminders, reminder_occurrences, memories TO {TOOLS}",
+    f"GRANT SELECT ({', '.join(TOOLS_REMINDER_COLUMNS)}) ON reminders TO {TOOLS}",
+    f"GRANT SELECT ON workspaces, reminder_occurrences, memories TO {TOOLS}",
     # Audit: append only; (id, at) because the insert returns its server-set timestamp.
     f"GRANT INSERT ON audit_events TO {TOOLS}",
     f"GRANT SELECT (id, at) ON audit_events TO {TOOLS}",
@@ -146,16 +166,23 @@ GRANTS_V1 = (
              f"FOR SELECT TO {TOOLS} USING (status = 'active' AND robot_visible AND {_MEMORY_CONSENT})"),
     *_policy("robot_heartbeat", "heartbeats",
              f"TO {TOOLS} USING (name = 'mcp_connector') WITH CHECK (name = 'mcp_connector')"),
+    # Audit rows the robot adds are its own, stamped now, and never the accepted suggestions that
+    # sanding_robot_suggest() alone writes and counts: it cannot spend or forge the allowance.
+    *_policy("robot_audit_read", "audit_events", f"FOR SELECT TO {TOOLS} USING (true)"),
+    *_policy("robot_audit_add", "audit_events",
+             f"""FOR INSERT TO {TOOLS} WITH CHECK (actor = 'robot_tool' AND action LIKE 'tool.%' AND at = now()
+                 AND NOT (action = '{SUGGEST_ACTION}' AND outcome = 'ok'))"""),
     # The robot's single memory write.
     _SUGGEST,
-    "REVOKE ALL ON FUNCTION public.sanding_robot_suggest(uuid, text, jsonb) FROM PUBLIC",
-    f"GRANT EXECUTE ON FUNCTION public.sanding_robot_suggest(uuid, text, jsonb) TO {APP}, {TOOLS}",
+    "REVOKE ALL ON FUNCTION public.sanding_robot_suggest(uuid, text) FROM PUBLIC",
+    f"GRANT EXECUTE ON FUNCTION public.sanding_robot_suggest(uuid, text) TO {APP}, {TOOLS}",
 )
 
 REVOKE_V1 = (
-    "DROP FUNCTION IF EXISTS public.sanding_robot_suggest(uuid, text, jsonb)",
+    "DROP FUNCTION IF EXISTS public.sanding_robot_suggest(uuid, text)",
     *(f"DROP POLICY IF EXISTS {p} ON {t}" for t in _RLS_TABLES
-      for p in ("app_all", "robot_reminders", "robot_occurrences", "robot_memories", "robot_heartbeat")),
+      for p in ("app_all", "robot_reminders", "robot_occurrences", "robot_memories", "robot_heartbeat",
+                "robot_audit_read", "robot_audit_add")),
     *(f"ALTER TABLE {t} DISABLE ROW LEVEL SECURITY" for t in _RLS_TABLES),
     f"""DO $$ BEGIN
           IF EXISTS (SELECT FROM pg_roles WHERE rolname = '{APP}') THEN

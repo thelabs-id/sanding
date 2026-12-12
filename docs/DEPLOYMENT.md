@@ -54,7 +54,7 @@ Each service connects with only the rights it needs (`apps/server/sanding/dbrole
 |---|---|---|
 | `sanding` (owner) | `migrate`: migrations, `post-restore`, `set-password`, `reset-mfa`; backups | everything |
 | `sanding_app` | `api`, `worker`, CLI commands run through `api` | read and write data; add audit events but never change or delete them; no schema changes |
-| `sanding_tools` | `mcp` and the robot's tool process | limited by the database, not only the code: row-level security shows it only robot-visible reminders and confirmed, robot-visible memories, and only while the owner's matching robot consent is on. It never reads the password hash, authenticator secret or audit details. Its one memory write, `sanding_robot_suggest()`, files a suggestion for review and enforces consent and the daily allowance. It writes only its own heartbeat and audit events |
+| `sanding_tools` | `mcp` and the robot's tool process | limited by the database, not only the code: row-level security shows it only robot-visible reminders and confirmed, robot-visible memories, and only while the owner's matching robot consent is on. It never reads the password hash, authenticator secret, reminder notes or audit details. Its one memory write, `sanding_robot_suggest()`, files a suggestion for review and enforces consent and the daily allowance. It writes only its own heartbeat and audit events |
 
 Migration 0006 creates the two roles without a login. Once, after deploying it, give them passwords and move each service to its role:
 ```sh
