@@ -19,19 +19,23 @@ copy, so restoring an older dump again can never skip the review.
 
 import fcntl
 import json
+import logging
 import os
 import re
 import uuid
 from collections.abc import Iterable
+from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import case, delete, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
-from .models import Memory, Owner
+from .models import Memory, MemorySuggestion, Owner
 from .scheduling import utcnow
 from .services import NotFound, audit, lock_owner, personal_workspace
+
+log = logging.getLogger(__name__)
 
 MAX_TEXT = 280
 MAX_ROBOT_SUGGESTIONS_PER_DAY = 20  # counted from the audit trail: every accepted call uses one
@@ -270,6 +274,53 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
     return memory, True
 
 
+SUGGESTION_TTL = timedelta(hours=1)  # the worker drops a suggestion it could not file by then
+
+
+def file_next_suggestion(session: Session) -> bool:
+    """File the robot's oldest queued suggestion as a candidate for the owner's review (run by the
+    worker, one suggestion per transaction). Returns False when the queue is empty.
+
+    This runs in its own transaction, never the robot's, so the robot cannot tell from its own
+    transaction whether a suggestion matched a memory it may not see (dbroles.py). Consent is
+    checked again under the owner lock and must be the same approval the suggestion was made under,
+    and the app's text checks apply even to a suggestion that reached the database directly. A
+    suggestion that cannot be filed is dropped and audited, so it can never block the queue."""
+    suggestion = session.scalar(select(MemorySuggestion).order_by(MemorySuggestion.created_at).limit(1)
+                                .with_for_update(skip_locked=True))
+    if suggestion is None:
+        return False
+    session.delete(suggestion)
+    owner = session.get(Owner, suggestion.owner_id)
+    if owner is None:  # unreachable while the foreign key cascades; recorded without one if it happens
+        audit(session, actor="worker", action="memory.suggestion", outcome="rejected", reason="owner_missing")
+        return True
+    reason = ""
+    try:
+        with session.begin_nested():
+            lock_owner(session, owner)
+            session.refresh(owner)
+            if not owner.robot_memory_access or owner.robot_memory_approved_at != suggestion.consent_at:
+                reason = "consent_changed"
+            elif utcnow() - suggestion.created_at > SUGGESTION_TTL:
+                reason = "expired"
+            elif personal_workspace(session, owner).id != suggestion.workspace_id:
+                reason = "workspace_changed"
+            else:
+                create_memory(session, owner, suggestion.text, source="robot")
+    except (ValueError, NotFound):  # secret-like or instruction-like text, or a duplicate saved meanwhile
+        reason = "invalid"
+    except DBAPIError:
+        raise  # a database problem (a lock timeout, a lost connection): roll back and retry next tick
+    except Exception:
+        log.warning("could not file a robot suggestion; dropped it", exc_info=False)
+        reason = "failed"
+    if reason:
+        audit(session, actor="worker", action="memory.suggestion", outcome="rejected", owner_id=owner.id,
+              workspace_id=suggestion.workspace_id, reason=reason)
+    return True
+
+
 def _record_edit(session: Session, memory: Memory) -> None:
     """Flush the edited row (unique text is checked here), then make the edit durable in the ledger."""
     memory.version += 1
@@ -287,6 +338,7 @@ def update_memory(session: Session, owner: Owner, memory_id, text: str, robot_vi
     """An owner correction: replaces the text in place (no copy of the old text is kept) and counts as review.
     expected_version is the version the form showed; a different one means a stale form."""
     text = clean_text(text)
+    lock_owner(session, owner)  # before the memory: serializes the duplicate check with saves and robot suggestions
     memory = get_memory(session, owner, memory_id, lock=True)
     if expected_version is not None and expected_version != memory.version:
         raise Conflict("This preference changed in another window. Reload it and make your change again.")
@@ -296,6 +348,8 @@ def update_memory(session: Session, owner: Owner, memory_id, text: str, robot_vi
         raise ValueError("That preference is already remembered.")
     changed = text != memory.text or robot_visible != memory.robot_visible
     if changed:
+        if text.lower() != memory.text.lower():
+            _drop_queued(session, owner, memory.text)
         memory.text, memory.robot_visible = text, robot_visible
         _record_edit(session, memory)
     if memory.status != "active":
@@ -306,6 +360,7 @@ def update_memory(session: Session, owner: Owner, memory_id, text: str, robot_vi
 
 
 def confirm_memory(session: Session, owner: Owner, memory_id) -> Memory:
+    lock_owner(session, owner)  # owner before memory, as everywhere (the worker files under the owner lock)
     memory = get_memory(session, owner, memory_id, lock=True)
     if memory.status != "active":
         memory.status, memory.review_reason, memory.confirmed_at = "active", "", utcnow()
@@ -315,12 +370,25 @@ def confirm_memory(session: Session, owner: Owner, memory_id) -> Memory:
 
 
 def delete_memory(session: Session, owner: Owner, memory_id) -> None:
+    lock_owner(session, owner)  # owner before memory, as everywhere
     memory = get_memory(session, owner, memory_id, lock=True)
     _ledger_append("delete", memory.id, memory.version)  # durable before the row goes
     audit(session, actor="owner", action="memory.delete", owner_id=owner.id, workspace_id=memory.workspace_id,
           target_type="memory", target_id=memory.id, was_status=memory.status)
+    _drop_queued(session, owner, memory.text)
     session.delete(memory)
     session.flush()
+
+
+def _drop_queued(session: Session, owner: Owner, text: str) -> None:
+    """Drop the robot's queued copies of text the owner just deleted or reworded, so filing cannot
+    bring it back. A copy the worker is filing right now is skipped (it holds the row first, then
+    waits for the owner lock this transaction holds)."""
+    ids = session.scalars(select(MemorySuggestion.id).where(MemorySuggestion.owner_id == owner.id,
+                                                            func.lower(MemorySuggestion.text) == text.lower())
+                          .with_for_update(skip_locked=True)).all()
+    if ids:
+        session.execute(delete(MemorySuggestion).where(MemorySuggestion.id.in_(ids)))
 
 
 def _words(query: str) -> list[str]:

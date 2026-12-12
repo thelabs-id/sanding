@@ -13,7 +13,7 @@ import urllib.request
 
 from sqlalchemy.dialects.postgresql import insert
 
-from . import logsafe, measures
+from . import logsafe, measures, memory
 from .config import settings
 from .db import session_scope
 from .models import Heartbeat
@@ -60,6 +60,14 @@ def tick() -> tuple[int, int]:
         recorded = record_due(session)
         expired = expire_stale(session)
         beat(session, "worker", host=socket.gethostname(), recorded=recorded, expired=expired)
+    # Robot suggestions, one per transaction (memory.file_next_suggestion).
+    try:
+        for _ in range(50):
+            with session_scope() as session:
+                if not memory.file_next_suggestion(session):
+                    break
+    except Exception:
+        log.exception("could not file robot suggestions")
     # Runtime evidence in its own transaction: a measurement problem never rolls back scheduling.
     try:
         with session_scope() as session:

@@ -11,12 +11,22 @@ from sanding.db import session_scope
 from sanding.models import AuditEvent, Memory, Owner
 from sanding.web.app import app
 
-from .conftest import make_owner
+from .conftest import admin_engine, make_owner
 from .test_web import client, csrf_of, login  # noqa: F401 (client is a fixture)
 
 
 def remember(text):
-    return mcp_tools.remember_for("owner", mcp_tools.clean_fields({"preference": text}, mcp_tools.DECLARED["sanding_remember"]), text)
+    reply = mcp_tools.remember_for("owner", mcp_tools.clean_fields({"preference": text}, mcp_tools.DECLARED["sanding_remember"]), text)
+    file_queued()
+    return reply
+
+
+def file_queued():
+    """What the worker does on its next tick: file the robot's queued suggestions."""
+    while True:
+        with session_scope() as s:
+            if not memory.file_next_suggestion(s):
+                return
 
 
 def prefs(topic=""):
@@ -293,17 +303,21 @@ def test_consent_is_checked_inside_the_data_query(session):
 
 
 def test_remember_rechecks_consent_under_the_owner_lock(session, monkeypatch):
-    make_owner(session, memory_access=True)
-    real_lock = services.lock_owner
+    owner = make_owner(session, memory_access=True)
+    session.commit()
+    real_clean = memory.clean_text
 
-    def revoke_then_lock(s, o):
-        with session_scope() as other:  # a settings save that commits before the lock
-            other.get(Owner, o.id).robot_memory_access = False
-        real_lock(s, o)
+    def revoke_then_clean(text, source):
+        # A settings save that commits after the tool's first consent check, just before the
+        # database function locks the owner row and checks again.
+        with session_scope() as other:
+            other.get(Owner, owner.id).robot_memory_access = False
+        return real_clean(text, source)
 
-    monkeypatch.setattr(services, "lock_owner", revoke_then_lock)
-    assert remember("I like rain")["saved"] is False
-    monkeypatch.setattr(services, "lock_owner", real_lock)
+    monkeypatch.setattr(memory, "clean_text", revoke_then_clean)
+    reply = remember("I like rain")
+    monkeypatch.setattr(memory, "clean_text", real_clean)
+    assert reply["saved"] is False and reply["available"] is False
     assert session.scalars(select(Memory)).all() == []
 
 
@@ -414,9 +428,10 @@ def test_allowance_does_not_reveal_private_matches(session):
     session.commit()
 
     def scenario(probe_text, already_used):
-        session.execute(delete(AuditEvent))
         session.execute(delete(Memory).where(Memory.source_type == "robot"))
         session.commit()
+        with admin_engine.begin() as conn:  # test setup: the application role cannot delete audit events
+            conn.execute(delete(AuditEvent))
         for i in range(already_used):
             remember(f"I like song number {i}")
         return [remember(probe_text), remember("I like a brand new song")]
@@ -463,8 +478,9 @@ def test_a_ledger_gap_quarantines_every_snapshot_that_predates_it(session, ledge
     assert restore_and_count_quarantined() == 0
     # Restoring the old pre-gap dump again (no acknowledgment inside it) quarantines again.
     session.execute(update(Memory).values(status="active", review_reason=""))
-    session.execute(delete(AuditEvent).where(AuditEvent.action == memory.GAP_ACKNOWLEDGED))
     session.commit()
+    with admin_engine.begin() as conn:  # as if the older dump were restored (audit rows are append-only)
+        conn.execute(delete(AuditEvent).where(AuditEvent.action == memory.GAP_ACKNOWLEDGED))
     assert restore_and_count_quarantined() == 2
 
 

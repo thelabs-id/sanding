@@ -208,6 +208,7 @@ Caddy, backups, restore and rollback.
 docker compose run --rm api python -m sanding.cli generate-keys   # keys for /etc/sanding/app.env
 docker compose build
 docker compose up -d                 # migrate runs first; api, worker and mcp wait for it
+python3 infrastructure/deployment/sanding-db-roles.py && docker compose up -d   # once: each service gets its own database role
 curl -s http://127.0.0.1:8000/readyz
 
 docker compose run --rm -it api python -m sanding.cli create-owner <username>

@@ -14,6 +14,8 @@ import sys
 
 from sqlalchemy import select
 
+from sanding import dbroles, memory
+from sanding.db import session_scope
 from sanding.models import AuditEvent, Memory
 
 from .conftest import make_owner
@@ -22,10 +24,12 @@ TIMEOUT = 60
 
 
 class StdioServer:
+    """The real tool process, connected as the robot tools' database role, as in production."""
+
     def __init__(self):
         self.proc = subprocess.Popen([sys.executable, "-m", "sanding.mcp_tools"], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                     env=dict(os.environ))
+                                     env=dict(os.environ, PGOPTIONS=f"-c role={dbroles.TOOLS}"))
         self.next_id = 0
 
     def send(self, message):
@@ -86,12 +90,14 @@ def test_tools_server_answers_over_stdio(session):
     finally:
         server.close()
 
+    with session_scope() as s:  # the worker's next tick files the queued suggestion
+        assert memory.file_next_suggestion(s)
     session.expire_all()
     assert [m.status for m in session.scalars(select(Memory))] == ["candidate"]
     audited = [(e.action, e.outcome, e.detail.get("reason"))
                for e in session.scalars(select(AuditEvent).where(AuditEvent.action.like("tool.%"))
                                         .order_by(AuditEvent.at, AuditEvent.id))]
-    assert audited == [("tool.sanding_remember", "ok", "created"),
+    assert audited == [("tool.sanding_remember", "ok", "queued"),
                        ("tool.sanding_remember", "rejected", "failed"),
                        ("tool.sanding_preferences", "ok", None),
                        ("tool.sanding_reminders", "denied", "access_disabled"),

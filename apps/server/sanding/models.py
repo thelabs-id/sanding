@@ -43,8 +43,10 @@ class Owner(Base):
 
     id: Mapped[uuid.UUID] = _id()
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
-    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
-    totp_secret_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    # Deferred: loaded only when used (sign-in, credential changes), so ordinary owner queries work
+    # for the robot tools' database role, which cannot read these columns (dbroles.py).
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False, deferred=True)
+    totp_secret_enc: Mapped[str] = mapped_column(Text, nullable=False, deferred=True)
     totp_last_step: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Jakarta", nullable=False)
     quiet_start: Mapped[time] = mapped_column(Time, default=time(22, 0), nullable=False)
@@ -209,6 +211,21 @@ class AuditEvent(Base):
     target_type: Mapped[str] = mapped_column(String(32), default="", nullable=False)
     target_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     detail: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+class MemorySuggestion(Base):
+    """A robot suggestion waiting to be filed (dbroles.py, sanding_robot_suggest). The worker turns it
+    into a candidate in its own transaction, so the robot's transaction looks the same whether the
+    text was new or matched a memory the robot may not see."""
+
+    __tablename__ = "memory_suggestions"
+
+    id: Mapped[uuid.UUID] = _id()
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    text: Mapped[str] = mapped_column(String(280), nullable=False)
+    consent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)  # the approval it was made under
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class Heartbeat(Base):

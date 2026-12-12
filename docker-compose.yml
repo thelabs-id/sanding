@@ -40,6 +40,12 @@ services:
     <<: *app
     build: apps/server
     command: ["alembic", "upgrade", "head"]
+    # Migrations, post-restore and credential resets run as the database owner; migrate.env names
+    # it once sanding-db-roles.py has moved app.env to the least-privileged role (DEPLOYMENT.md).
+    env_file:
+      - path: /etc/sanding/app.env
+      - path: /etc/sanding/migrate.env
+        required: false
     restart: "no"
     volumes:  # read by post-restore; must already exist (docs/DEPLOYMENT.md), never created as root
       - type: bind
@@ -84,7 +90,7 @@ services:
   mcp:
     <<: *app
     command: ["python", "-m", "sanding.mcp_connector"]
-    env_file: [/etc/sanding/app.env, /etc/sanding/mcp.env]
+    env_file: [/etc/sanding/app.env, /etc/sanding/mcp.env]  # mcp.env's DATABASE_URL names the robot tools' role
     environment:
       # The vendor-facing process never holds the console's signing or encryption keys.
       SANDING_SECRET_KEY: ""

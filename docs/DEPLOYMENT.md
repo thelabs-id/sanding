@@ -20,8 +20,9 @@ Secrets stay out of Git and out of the images. They live in root-owned files tha
 | File | Variables |
 |---|---|
 | `/etc/sanding/postgres.env` | `POSTGRES_PASSWORD` |
-| `/etc/sanding/app.env` | `DATABASE_URL`, `SANDING_SECRET_KEY` (session signing), `SANDING_DATA_KEY` (Fernet key for stored TOTP secrets), `SANDING_TIMEZONE`, `SANDING_MCP_OWNER` |
-| `/etc/sanding/mcp.env` | `MCP_ENDPOINT`, the StackChan World access point address, which is a credential |
+| `/etc/sanding/app.env` | `DATABASE_URL` (the `sanding_app` role), `SANDING_SECRET_KEY` (session signing), `SANDING_DATA_KEY` (Fernet key for stored TOTP secrets), `SANDING_TIMEZONE`, `SANDING_MCP_OWNER` |
+| `/etc/sanding/mcp.env` | `MCP_ENDPOINT`, the StackChan World access point address, which is a credential; `DATABASE_URL` (the `sanding_tools` role) |
+| `/etc/sanding/migrate.env` | `DATABASE_URL` (the database owner), used only by the `migrate` service |
 
 Generate keys with `docker compose run --rm api python -m sanding.cli generate-keys`. `SANDING_DATA_KEY` is not stored in database backups. Keep a separate offline copy. Without it, MFA secrets cannot be decrypted after a restore, and every owner must run `reset-mfa`.
 
@@ -45,6 +46,25 @@ docker compose ps
 curl -s http://127.0.0.1:8000/readyz
 ```
 Install `infrastructure/deployment/Caddyfile` as `/etc/caddy/Caddyfile` and reload Caddy. Install the backup unit and timer, and the ledger sync path, service and timer, from `infrastructure/deployment/` into `/etc/systemd/system/`. Then enable them with `systemctl enable --now sanding-backup.timer sanding-ledger-sync.path sanding-ledger-sync.timer`.
+
+## Database roles
+Each service connects with only the rights it needs (`apps/server/sanding/dbroles.py`, [SECURITY-REVIEW.md](SECURITY-REVIEW.md) #4b):
+
+| Role | Used by | Can |
+|---|---|---|
+| `sanding` (owner) | `migrate`: migrations, `post-restore`, `set-password`, `reset-mfa`; backups | everything |
+| `sanding_app` | `api`, `worker`, CLI commands run through `api` | read and write data; add audit events but never change or delete them; no schema changes |
+| `sanding_tools` | `mcp` and the robot's tool process | limited by the database, not only the code: row-level security shows it only robot-visible reminders and confirmed, robot-visible memories, and only while the owner's matching robot consent is on. It never reads the password hash, authenticator secret, reminder notes or audit details. Its one memory write, `sanding_robot_suggest()`, queues a suggestion, which the worker files for review within one tick, and enforces consent and the daily allowance. It writes only its own heartbeat and audit events |
+
+Migration 0006 creates the two roles without a login. Once, after deploying it, give them passwords and move each service to its role:
+```sh
+cd /opt/sanding/app
+python3 infrastructure/deployment/sanding-db-roles.py   # writes migrate.env first, then app.env and mcp.env; prints nothing secret
+docker compose up -d
+python3 infrastructure/deployment/sanding-db-roles.py --check   # reads the files only
+curl -s http://127.0.0.1:8000/readyz && docker compose ps
+```
+Running the script again rotates both passwords. Both change in one transaction, PostgreSQL receives only SCRAM verifiers, and the files are replaced only after PostgreSQL accepted the change. If it refuses, nothing changes. If a run is interrupted or reports an error after PostgreSQL may have committed, run the script again **before** `docker compose up -d`: each run sets a fresh pair in both places. Then check that `/readyz` is ok (the console) and that `docker compose logs mcp` shows the connector connected (the robot role). A later change to the grants goes in a new migration with a new version of the grants; released versions are never edited.
 
 ## Owner account
 ```sh
@@ -71,7 +91,7 @@ rclone config --config /etc/sanding/rclone.conf   # add the offsite remote (S3, 
 echo 'OFFSITE_REMOTE=<remote>:<bucket-or-folder>' > /etc/sanding/backup.env
 chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
 ```
-- `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk), keeps 30 days locally and offsite. Each run also writes an encrypted copy of the memory deletion ledger (`sanding-<stamp>.ledger.age`). It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
+- `sanding-backup.timer` runs `sanding-backup.sh` at 02:00 WIB: it streams `pg_dump` through a listing check and `age` (no plaintext on disk; the robot's suggestion queue is left out), keeps 30 days locally and offsite. Each run also writes an encrypted copy of the memory deletion ledger (`sanding-<stamp>.ledger.age`). It refuses to run without a recipient key, and exits with status 3 (the unit shows failed) while no offsite remote is configured.
 - `sanding-ledger-sync.path` runs `sanding-ledger-sync.sh` whenever the ledger changes, so a deletion is offsite within seconds and doesn't wait for the nightly backup. A failed upload retries every minute, and `sanding-ledger-sync.timer` reconciles every 15 minutes. Each copy is a new `sanding-<stamp>.ledger.age` with its checksum and is never overwritten. The checksum uploads first, so a half-finished upload leaves an incomplete pair that restore skips, and older good copies stay intact. Until an offsite remote is configured, the script exits 3 and the unit shows failed. Watch `systemctl status sanding-ledger-sync.service`: while it is failing, deletions since the last good copy exist only on this VPS.
 - `sanding-restore-drill.sh <private-key-file> [backup]` decrypts the newest backup into a throwaway container and prints row counts and the schema version. Run it after setup and after each schema change, then remove the key file from the VPS. It records the result (pass or fail, seconds, backup age) for the **Measurements** page through the api container in `SANDING_APP_DIR` (default `/opt/sanding/app`); see [MEASUREMENTS.md](MEASUREMENTS.md#nfr-04-recovery).
 - A restore loses the uptime samples taken since the backup, so that period shows as downtime on the Measurements page. It records the result, its duration and the backup's age on the **Measurements** page (NFR-04), through the api container in `SANDING_APP_DIR` (default `/opt/sanding/app`). Failures are recorded too. See [MEASUREMENTS.md](MEASUREMENTS.md).
@@ -80,13 +100,22 @@ chmod 600 /etc/sanding/rclone.conf /etc/sanding/backup.env
      ```sh
      docker compose stop api worker mcp
      docker compose exec -T postgres dropdb -U sanding sanding && docker compose exec -T postgres createdb -U sanding sanding
+     # The dump grants to the least-privileged roles, which live in the cluster, not the database:
+     # create any that are missing (a new host, or a lost PostgreSQL volume) before restoring.
+     docker compose exec -T postgres psql -U sanding -d sanding -v ON_ERROR_STOP=1 <<'SQL'
+     DO $$ BEGIN
+       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sanding_app') THEN CREATE ROLE sanding_app NOLOGIN; END IF;
+       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sanding_tools') THEN CREATE ROLE sanding_tools NOLOGIN; END IF;
+     END $$
+     SQL
      age --decrypt -i <key> <backup>.dump.age | docker compose exec -T postgres pg_restore -U sanding -d sanding --no-owner --exit-on-error
      ```
   2. If the host's own `/var/lib/sanding/ledger/memory-ledger.jsonl` survived, keep it: post-restore then replays it precisely. Otherwise download the offsite folder and run `infrastructure/backup/sanding-ledger-install.sh <key> <downloaded-folder>`. The script decrypts every `sanding-*.ledger.age` whose checksum matches and checks that the copies are prefixes of one another. It installs the longest, after checking every record, and creates the ledger directory, which the next step's `migrate` container needs. If the copies disagree it stops, and you pass one chosen copy instead of the folder. If every copy is lost, run it with `--none`. Either way it appends a **gap** record. Changes after the copy are unknown, so post-restore sends **every** memory in a snapshot that predates the gap back to the owner's review list, and none reaches the robot until the owner confirms it again. The gap stays in the ledger and every later copy, so restoring an old dump again later can't skip that review. Snapshots taken after the recovery replay exactly.
   3. Bring the restored schema up to date: `docker compose run --rm migrate` (runs `alembic upgrade head`).
   4. Run `docker compose run --rm migrate python -m sanding.cli post-restore` **before** starting `api` and `mcp`. It refuses to run on an out-of-date schema or without the ledger. It purges memories deleted after the snapshot and sends memories edited after it back for review, or all memories when the snapshot predates a ledger gap. It signs out every session (including any revoked after the snapshot), turns robot access off until the owner re-approves it, and disables the restored passwords and authenticator secrets, because they may have been rotated after the snapshot. Add `--keep-credentials` only if you know no password or authenticator changed since the snapshot.
   5. Unless you kept them, set new credentials: `docker compose run --rm -it migrate python -m sanding.cli set-password <username>` and `... reset-mfa <username>`.
-  6. Start the services and verify identity, reminders and memory in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
+  6. If the roles were just created, run `infrastructure/deployment/sanding-db-roles.py` to give them passwords (see [Database roles](#database-roles)).
+  7. Start the services and verify identity, reminders and memory in the console. Rotating `SANDING_SECRET_KEY` after a restore is a further safeguard.
 
 ## Tests
 The tests erase every table before each test. They refuse to run unless `SANDING_TEST_DATABASE_URL` points to a database whose name ends in `_test`; they never use `DATABASE_URL`:
@@ -109,3 +138,9 @@ When gitleaks flags a value that is deliberately fake, confirm it matches no rea
 
 ## Rollback
 Redeploy the previous release export and run `docker compose up -d --build`. Migrations are reversible with `docker compose run --rm migrate alembic downgrade <revision>`. Take a backup before any schema change.
+
+Rolling back past migration 0006 after the services moved to their roles takes this order. Releases before 0006 expect every service to connect as the owner, and their `migrate` service reads only `app.env`:
+1. Stop the services: `docker compose stop api worker mcp`.
+2. With the **current** release, which still knows the owner's URL: `docker compose run --rm migrate alembic downgrade 0005`.
+3. Put the owner's URL back: copy `DATABASE_URL` from `migrate.env` into `app.env`, then remove it from `mcp.env` and delete `migrate.env`.
+4. Deploy the previous release and run `docker compose up -d`.

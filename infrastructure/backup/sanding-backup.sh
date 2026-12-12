@@ -32,7 +32,9 @@ compose=(docker compose --project-directory "$APP_DIR")
 # and its exit status is recorded and verified explicitly.
 check_status=$(mktemp)
 trap 'rm -f "$check_status" "$target.partial"' EXIT
+# The robot's suggestion queue holds unchecked text for seconds: its rows stay out of backups.
 "${compose[@]}" exec -T postgres pg_dump -U sanding -d sanding --format=custom --no-owner \
+  --exclude-table-data=memory_suggestions \
   | tee >("${compose[@]}" exec -T postgres pg_restore -f /dev/null > /dev/null 2>&1; echo $? > "$check_status") \
   | age --encrypt --recipients-file "$RECIPIENTS" > "$target.partial"
 for _ in $(seq 1 120); do [ -s "$check_status" ] && break; sleep 1; done  # wait for the check to finish

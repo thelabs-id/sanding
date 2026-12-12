@@ -21,12 +21,12 @@ import sys
 
 import qrcode
 from cryptography.fernet import Fernet
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from . import measures, security, services
 from .db import session_scope
-from .models import Owner
+from .models import MemorySuggestion, Owner
 
 
 def read_password() -> str:
@@ -180,6 +180,9 @@ def post_restore(keep_credentials: bool = False) -> None:
                        unacknowledged_gaps=len(gaps),
                        ledger_lines_skipped=skipped,
                        **reapplied)
+        # Robot suggestions queued before the snapshot were made under an approval that no longer
+        # stands (backups leave the queue's rows out anyway).
+        session.execute(delete(MemorySuggestion))
         owners = list(session.scalars(select(Owner).with_for_update()))
         for owner in owners:
             # A random epoch matches no cookie issued before or after the snapshot.

@@ -13,13 +13,14 @@ import sys
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import exists, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, select
+from sqlalchemy import text as sa_text
+from sqlalchemy.orm import Session, defer
 
 from . import memory, services
 from .config import settings
 from .db import session_scope
-from .models import AuditEvent, Memory, Owner, Reminder, Workspace
+from .models import Memory, Owner, Reminder, Workspace
 from .scheduling import in_quiet_hours, utcnow
 from .timefmt import label
 
@@ -50,15 +51,16 @@ def clean_fields(arguments, declared: frozenset[str] = DECLARED_FIELDS) -> dict:
     return {"argument_count": len(names), "undeclared_count": sum(name not in declared for name in names)}
 
 
-def reminder_consent(owner) -> object:
+def reminder_consent(owner) -> ColumnElement[bool]:
     """Evaluated inside each data query, so a revocation that commits mid-call takes effect at once."""
-    return exists().where(Owner.id == owner.id, Owner.robot_reminder_access.is_(True),
-                          Owner.robot_access_approved_at.is_not(None))
+    # Select the id only: the robot tools' role cannot read every owner column (dbroles.py).
+    return select(Owner.id).where(Owner.id == owner.id, Owner.robot_reminder_access.is_(True),
+                                  Owner.robot_access_approved_at.is_not(None)).exists()
 
 
-def memory_consent(owner) -> object:
-    return exists().where(Owner.id == owner.id, Owner.robot_memory_access.is_(True),
-                          Owner.robot_memory_approved_at.is_not(None))
+def memory_consent(owner) -> ColumnElement[bool]:
+    return select(Owner.id).where(Owner.id == owner.id, Owner.robot_memory_access.is_(True),
+                                  Owner.robot_memory_approved_at.is_not(None)).exists()
 
 
 def audit_call(username: str, outcome: str, reason: str, fields: dict, tool: str = "unknown") -> None:
@@ -112,28 +114,11 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
             return {**gate, "saved": False}
         owner, workspace = gate
         common: dict[str, Any] = dict(actor="robot_tool", action=f"tool.{REMEMBER}", owner_id=owner.id, workspace_id=workspace.id)
-        # Lock the owner row and re-read consent: a revocation either commits first (and is seen
-        # here) or waits for this call to finish.
-        services.lock_owner(session, owner)
-        session.refresh(owner)
-        if not (owner.robot_memory_access and owner.robot_memory_approved_at):
-            services.audit(session, outcome="denied", reason="access_disabled", **common, **fields)
-            return {"available": False, "saved": False,
-                    "message": "Robot access to Sanding preferences is turned off. The owner can enable it in the Sanding console."}
-        # A daily allowance counted from accepted calls, whatever they matched: unlike a cap on
-        # waiting rows, it cannot reveal whether a guess matched a memory the robot cannot read.
-        used = session.scalar(select(func.count()).select_from(AuditEvent).where(
-            AuditEvent.owner_id == owner.id, AuditEvent.action == f"tool.{REMEMBER}", AuditEvent.outcome == "ok",
-            AuditEvent.at > utcnow() - timedelta(days=1))) or 0
-        if used >= memory.MAX_ROBOT_SUGGESTIONS_PER_DAY:
-            services.audit(session, outcome="rejected", reason="daily_limit", **common, **fields)
-            return {"saved": False, "message": "Not saved: the robot has suggested enough preferences for today."}
         if not isinstance(preference, str):
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": "Pass the preference as one short sentence."}
         try:
-            with session.begin_nested():
-                saved, created = memory.create_memory(session, owner, preference, source="robot")
+            cleaned = memory.clean_text(preference, "robot")
         except memory.SecretLike:
             services.audit(session, outcome="rejected", reason="secret_like", **common, **fields)
             return {"saved": False, "message": "That looks like a password, code or account number, so Sanding did not "
@@ -141,9 +126,27 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
         except ValueError as error:
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": f"Not saved: {error}"}
-        services.audit(session, outcome="ok", reason="created" if created else "already_known",
-                       target_type="memory", target_id=saved.id, **common, **fields)
-        if not created and saved.status == "active" and saved.robot_visible:
+        # Whether the robot may already know it: every memory it can read, compared here, so the
+        # query is the same whatever the text is (dbroles.py).
+        readable = {t.lower() for t in session.scalars(select(Memory.text).where(
+            Memory.owner_id == owner.id, Memory.workspace_id == workspace.id, Memory.status == "active",
+            Memory.robot_visible.is_(True), memory_consent(owner)))}
+        # The database queues the suggestion (dbroles.py): it locks the owner row and re-reads consent,
+        # so a revocation either commits first or waits; it counts the daily allowance from every
+        # accepted call; and it audits the call. The worker files it for the owner's review.
+        result = session.scalar(sa_text("SELECT public.sanding_robot_suggest(:owner, :text)"),
+                                {"owner": owner.id, "text": cleaned})
+        if result == "denied":
+            services.audit(session, outcome="denied", reason="access_disabled", **common, **fields)
+            return {"available": False, "saved": False,
+                    "message": "Robot access to Sanding preferences is turned off. The owner can enable it in the Sanding console."}
+        if result == "limit":
+            services.audit(session, outcome="rejected", reason="daily_limit", **common, **fields)
+            return {"saved": False, "message": "Not saved: the robot has suggested enough preferences for today."}
+        if result != "saved":
+            services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
+            return {"saved": False, "message": "Not saved: pass the preference as one short sentence."}
+        if cleaned.lower() in readable:
             return {"saved": True, "message": "Sanding already remembers that."}
         # Same answer for new text and for text matching a private or unconfirmed memory:
         # the robot learns nothing about what it cannot read.
@@ -173,8 +176,10 @@ def reminders_for(username: str, fields: dict | list) -> dict:
         speakable = (*visible, Reminder.speak_in_quiet_hours.is_(True)) if quiet else visible
         held_where = (*visible, Reminder.speak_in_quiet_hours.is_(False))
         week = timedelta(days=7)
-        due_items = services.due_now(session, owner, limit=5, now=now, where=speakable)
-        soon_items = services.upcoming(session, owner, within=week, limit=5, now=now, where=speakable)
+        # The robot's database role cannot read notes (dbroles.py), and the robot never needs them.
+        no_notes = (defer(Reminder.notes, raiseload=True),)
+        due_items = services.due_now(session, owner, limit=5, now=now, where=speakable, options=no_notes)
+        soon_items = services.upcoming(session, owner, within=week, limit=5, now=now, where=speakable, options=no_notes)
         held = (services.count_due(session, owner, now=now, where=held_where)
                 + services.count_upcoming(session, owner, within=week, now=now, where=held_where)) if quiet else 0
         due = [{"title": reminder.title, "was_due": label(occurrence.scheduled_at, tz)} for occurrence, reminder in due_items]

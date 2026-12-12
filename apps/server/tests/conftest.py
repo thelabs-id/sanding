@@ -18,18 +18,42 @@ os.environ["SANDING_DATA_KEY"] = "tKJhW6aJm1Ue0yF3zTq8nJ0yJ0vZ1x2ZcGx1bV8o3Pk="
 os.environ["SANDING_COOKIE_SECURE"] = "false"
 os.environ["SANDING_MCP_OWNER"] = "owner"
 
-import pytest
-from sqlalchemy import text
+from functools import lru_cache
 
-from sanding import scheduling, security, services
-from sanding.db import engine, session_factory
+import pytest
+from sqlalchemy import create_engine, text
+
+import sanding.db
+from sanding import dbroles, scheduling, security, services
 from sanding.models import Base
+
+# The tests connect as the test database's superuser only to create, grant and wipe tables. The
+# code under test runs as the least-privileged application role, as in production (dbroles.py).
+admin_engine = create_engine(_test_url)
+
+
+@lru_cache
+def _app_engine():
+    return create_engine(_test_url, connect_args={"options": f"-c role={dbroles.APP}"}, hide_parameters=True)
+
+
+sanding.db.engine = _app_engine
+sanding.db.session_factory.cache_clear()
+session_factory = sanding.db.session_factory
+
+
+@pytest.fixture(scope="session")
+def schema():
+    """Tables, roles, policies and the suggestion function, once per run: re-creating policies takes
+    strong table locks, so doing it before every test would contend with the previous test's leftovers."""
+    Base.metadata.create_all(admin_engine)
+    with admin_engine.begin() as conn:
+        dbroles.apply(conn)
 
 
 @pytest.fixture(autouse=True)
-def clean_db():
-    Base.metadata.create_all(engine())
-    with engine().begin() as conn:
+def clean_db(schema):
+    with admin_engine.begin() as conn:
         conn.execute(text("TRUNCATE " + ", ".join(t.name for t in reversed(Base.metadata.sorted_tables)) + " CASCADE"))
     yield
 
