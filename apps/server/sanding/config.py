@@ -1,7 +1,7 @@
 """Runtime settings, read once from the environment."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 
@@ -20,6 +20,7 @@ class Settings:
     session_hours: int
     worker_interval: float
     mcp_owner: str
+    jina_api_key: str = field(default="", repr=False)
 
 
 @lru_cache
@@ -33,4 +34,5 @@ def settings() -> Settings:
         session_hours=int(os.getenv("SANDING_SESSION_HOURS", "12")),
         worker_interval=float(os.getenv("SANDING_WORKER_INTERVAL", "15")),
         mcp_owner=os.getenv("SANDING_MCP_OWNER", ""),
+        jina_api_key=os.getenv("JINA_PAYG_API_KEY", "").strip(),
     )

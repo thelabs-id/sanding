@@ -69,10 +69,12 @@ def test_tools_server_answers_over_stdio(session):
         server.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
         tools = {t["name"]: t for t in server.request("tools/list")["result"]["tools"]}
-        assert set(tools) == {"sanding_reminders", "sanding_preferences", "sanding_remember", "sanding_weather"}
+        assert set(tools) == {"sanding_reminders", "sanding_preferences", "sanding_remember",
+                              "sanding_weather", "sanding_search"}
         assert tools["sanding_remember"]["inputSchema"]["required"] == ["preference"]
         assert "topic" in tools["sanding_preferences"]["inputSchema"]["properties"]
         assert "days" in tools["sanding_weather"]["inputSchema"]["properties"]
+        assert tools["sanding_search"]["inputSchema"]["required"] == ["query"]
 
         error, text = server.call("sanding_remember", {"preference": "I like kopi tubruk"})
         assert not error and json.loads(text)["saved"] is True
@@ -87,6 +89,9 @@ def test_tools_server_answers_over_stdio(session):
         assert not error and json.loads(text)["available"] is False  # reminder access is a separate consent
 
         error, text = server.call("sanding_weather", {"days": 1})
+        assert not error and json.loads(text)["available"] is False  # capability is off by default
+
+        error, text = server.call("sanding_search", {"query": "secret query phrase"})
         assert not error and json.loads(text)["available"] is False  # capability is off by default
 
         error, text = server.call("delete_everything", {"x": 1})
@@ -106,6 +111,8 @@ def test_tools_server_answers_over_stdio(session):
                        ("tool.sanding_preferences", "ok", None),
                        ("tool.sanding_reminders", "denied", "access_disabled"),
                        ("tool.sanding_weather", "denied", "grant_disabled"),
+                       ("tool.sanding_search", "denied", "grant_disabled"),
                        ("tool.unknown", "rejected", "unknown_tool")]
     assert all("delete_everything" not in json.dumps(e.detail) and "kopi" not in json.dumps(e.detail)
+               and "secret query" not in json.dumps(e.detail)
                for e in session.scalars(select(AuditEvent)))

@@ -5,11 +5,12 @@ and scoped to an owner and workspace. External capability outputs are untrusted 
 durable memory automatically (CAP-01).
 
 Lock ordering invariant: `owners` is ALWAYS locked before `capability_grants`, which is ALWAYS locked
-before `capability_approvals`. For external HTTP capabilities (`weather.forecast`), admission reserves
-a quota slot in a short transaction, DNS/TLS connection setup and HTTP response reads run outside any
-database transaction, and only the brief HTTP request-write step (`conn.request()`) runs inside
-`_weather_dispatch_guard` (`owners FOR SHARE` on the console path to serialize `session_epoch` changes,
-`owners FOR KEY SHARE` on the robot path, followed by `capability_grants FOR SHARE`).
+before `capability_approvals`. For external HTTP capabilities (`weather.forecast`, `web.search`),
+admission reserves a quota slot in a short transaction, DNS/TLS connection setup and HTTP response
+reads run outside any database transaction, and only the brief HTTP request-write step
+(`conn.request()`) runs inside `_capability_dispatch_guard` (`owners FOR SHARE` on the console path
+to serialize `session_epoch` changes, `owners FOR KEY SHARE` on the robot path, followed by
+`capability_grants FOR SHARE`).
 """
 
 import contextlib
@@ -28,7 +29,8 @@ from sqlalchemy import select, update
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
-from . import services, weather
+from . import search, services, weather
+from .config import settings
 from .db import session_scope
 from .models import CapabilityApproval, CapabilityExecution, CapabilityGrant, Owner, Workspace
 from .scheduling import utcnow
@@ -66,6 +68,7 @@ class CapabilitySpec:
 
 
 WEATHER = "weather.forecast"
+WEB_SEARCH = "web.search"
 REMINDER_CREATE = "reminders.create"
 
 REGISTRY: dict[str, CapabilitySpec] = {
@@ -86,6 +89,24 @@ REGISTRY: dict[str, CapabilitySpec] = {
         default_providers=("open-meteo",),
         requires_external_terms=True,
         default_config={"location": "Jakarta", "latitude": -6.2088, "longitude": 106.8456},
+    ),
+    WEB_SEARCH: CapabilitySpec(
+        name=WEB_SEARCH,
+        title="Web search",
+        description="Read-only web search via Jina AI Search (s.jina.ai) returning titles, URLs and concise "
+                    "snippets. Uses JINA_PAYG_API_KEY from server environment. Never writes to memory.",
+        risk="low",
+        read_only=True,
+        min_execute_level="L1",
+        max_grant_level="L1",
+        allowed_scopes=("personal",),
+        default_max_calls_per_hour=20,
+        timeout_seconds=12.0,
+        mcp_tool="sanding_search",
+        available_providers=search.PROVIDERS,
+        default_providers=("jina",),
+        requires_external_terms=True,
+        default_config={"max_results": search.DEFAULT_MAX_RESULTS},
     ),
     REMINDER_CREATE: CapabilitySpec(
         name=REMINDER_CREATE,
@@ -131,6 +152,18 @@ class WeatherAdmission:
     longitude: float
     timezone: str
     days: int
+    timeout_seconds: float
+    started_monotonic: float
+
+
+@dataclass(frozen=True)
+class SearchAdmission:
+    execution_id: uuid.UUID
+    grant_revision: uuid.UUID
+    grant_level: str
+    allowed_providers: tuple[str, ...]
+    query: str
+    max_results: int
     timeout_seconds: float
     started_monotonic: float
 
@@ -194,6 +227,18 @@ def validate_arguments(spec: CapabilitySpec, raw: dict[str, Any] | None) -> dict
         if isinstance(days_raw, bool) or not isinstance(days_raw, int) or not 1 <= days_raw <= 3:
             raise ValueError("days must be an integer between 1 and 3.")
         return {"days": days_raw}
+    if spec.name == WEB_SEARCH:
+        unknown = set(raw) - {"query", "max_results"}
+        if unknown:
+            raise ValueError("Undeclared arguments are not allowed.")
+        query = _clean_text(raw.get("query"), field_name="query", max_len=200)
+        out: dict[str, Any] = {"query": query}
+        if raw.get("max_results") is not None:
+            mr = raw["max_results"]
+            if isinstance(mr, bool) or not isinstance(mr, int) or not 1 <= mr <= search.MAX_RESULTS_CAP:
+                raise ValueError(f"max_results must be an integer between 1 and {search.MAX_RESULTS_CAP}.")
+            out["max_results"] = mr
+        return out
     if spec.name == REMINDER_CREATE:
         unknown = set(raw) - {"title", "due_at", "recurrence", "notes"}
         if unknown:
@@ -231,6 +276,17 @@ def validate_config(spec: CapabilitySpec, raw: dict[str, Any] | None) -> dict[st
         if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
             raise PolicyError("Latitude must be between -90 and 90, longitude between -180 and 180.")
         return {"location": location, "latitude": round(lat, 4), "longitude": round(lon, 4)}
+    if spec.name == WEB_SEARCH:
+        raw_max = data.get("max_results", search.DEFAULT_MAX_RESULTS)
+        if isinstance(raw_max, bool):
+            raise PolicyError(f"Max results must be between 1 and {search.MAX_RESULTS_CAP}.")
+        try:
+            mr = int(raw_max)
+        except (TypeError, ValueError) as error:
+            raise PolicyError(f"Max results must be between 1 and {search.MAX_RESULTS_CAP}.") from error
+        if not 1 <= mr <= search.MAX_RESULTS_CAP:
+            raise PolicyError(f"Max results must be between 1 and {search.MAX_RESULTS_CAP}.")
+        return {"max_results": mr}
     return {}
 
 
@@ -683,14 +739,15 @@ def sweep_stale_executions(session: Session, max_age_seconds: int = 60) -> int:
 
 
 @contextlib.contextmanager
-def _weather_dispatch_guard(owner_id: uuid.UUID, workspace_id: uuid.UUID, grant_revision: uuid.UUID,
-                            provider: str, *, actor: str, timeout_s: float = 2.0,
-                            expected_session_epoch: int | None = None) -> Iterator[bool]:
+def _capability_dispatch_guard(owner_id: uuid.UUID, workspace_id: uuid.UUID, capability: str,
+                               grant_revision: uuid.UUID, provider: str, *, actor: str,
+                               timeout_s: float = 2.0,
+                               expected_session_epoch: int | None = None) -> Iterator[bool]:
     """Hold owners (FOR SHARE on console path to serialize session_epoch updates; FOR KEY SHARE on
     robot path) -> capability_grants (FOR SHARE) strictly across the brief HTTP request-write step.
 
     Prevents grant revocation or console sign-out from committing between final authorization and
-    sending coordinates, while keeping DNS/TLS connect and response reads outside database locks.
+    sending outbound request bytes, while keeping DNS/TLS connect and response reads outside DB locks.
     """
     timeout_ms = max(50, int(min(timeout_s, 1.0) * 1000))
     cm = session_scope()
@@ -704,13 +761,13 @@ def _weather_dispatch_guard(owner_id: uuid.UUID, workspace_id: uuid.UUID, grant_
             session.execute(sa_text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(timeout_ms)})
             if actor == "robot_tool":
                 ok = session.scalar(
-                    sa_text("SELECT public.sanding_robot_capability_lock_dispatch(:o, :w, :rev, :prov)"),
-                    {"o": owner_id, "w": workspace_id, "rev": grant_revision, "prov": provider},
+                    sa_text("SELECT public.sanding_robot_capability_lock_dispatch(:o, :w, :cap, :rev, :prov)"),
+                    {"o": owner_id, "w": workspace_id, "cap": capability, "rev": grant_revision, "prov": provider},
                 )
             else:
                 ok = session.scalar(
-                    sa_text("SELECT public.sanding_app_capability_lock_dispatch(:o, :w, :rev, :prov, :ep)"),
-                    {"o": owner_id, "w": workspace_id, "rev": grant_revision, "prov": provider,
+                    sa_text("SELECT public.sanding_app_capability_lock_dispatch(:o, :w, :cap, :rev, :prov, :ep)"),
+                    {"o": owner_id, "w": workspace_id, "cap": capability, "rev": grant_revision, "prov": provider,
                      "ep": expected_session_epoch},
                 )
             allowed = bool(ok)
@@ -722,13 +779,30 @@ def _weather_dispatch_guard(owner_id: uuid.UUID, workspace_id: uuid.UUID, grant_
             cm.__exit__(None, None, None)
 
 
+def _capability_provider_still_allowed(owner_id: uuid.UUID, workspace_id: uuid.UUID, capability: str,
+                                       grant_revision: uuid.UUID, provider: str, timeout_s: float = 2.0, *,
+                                       actor: str = "owner", expected_session_epoch: int | None = None) -> bool:
+    """Short bounded read-only check bound to grant_revision and optional session_epoch; fails closed."""
+    with _capability_dispatch_guard(owner_id, workspace_id, capability, grant_revision, provider, actor=actor,
+                                    timeout_s=timeout_s, expected_session_epoch=expected_session_epoch) as allowed:
+        return allowed
+
+
+@contextlib.contextmanager
+def _weather_dispatch_guard(owner_id: uuid.UUID, workspace_id: uuid.UUID, grant_revision: uuid.UUID,
+                            provider: str, *, actor: str, timeout_s: float = 2.0,
+                            expected_session_epoch: int | None = None) -> Iterator[bool]:
+    with _capability_dispatch_guard(owner_id, workspace_id, WEATHER, grant_revision, provider, actor=actor,
+                                    timeout_s=timeout_s, expected_session_epoch=expected_session_epoch) as allowed:
+        yield allowed
+
+
 def _weather_provider_still_allowed(owner_id: uuid.UUID, workspace_id: uuid.UUID,
                                     grant_revision: uuid.UUID, provider: str, timeout_s: float = 2.0, *,
                                     actor: str = "owner", expected_session_epoch: int | None = None) -> bool:
-    """Short bounded read-only check bound to grant_revision and optional session_epoch; fails closed."""
-    with _weather_dispatch_guard(owner_id, workspace_id, grant_revision, provider, actor=actor,
-                                 timeout_s=timeout_s, expected_session_epoch=expected_session_epoch) as allowed:
-        return allowed
+    return _capability_provider_still_allowed(owner_id, workspace_id, WEATHER, grant_revision, provider,
+                                              timeout_s=timeout_s, actor=actor,
+                                              expected_session_epoch=expected_session_epoch)
 
 
 def finish_weather(session: Session, owner: Owner, workspace: Workspace, admission: WeatherAdmission,
@@ -834,6 +908,188 @@ def run_weather(owner_id: uuid.UUID, workspace_id: uuid.UUID, arguments: dict[st
         )
 
 
+def admit_search(session: Session, owner: Owner, workspace: Workspace, arguments: dict[str, Any] | None = None, *,
+                 actor: str = "owner", api_key: str | None = None,
+                 audit_fields: dict[str, Any] | None = None) -> tuple[SearchAdmission | None, ExecutionResult | None]:
+    """Phase 1 for web search: validate & reserve a quota slot in a short DB transaction (no HTTP yet)."""
+    started = time.monotonic()
+    spec = REGISTRY[WEB_SEARCH]
+
+    def elapsed() -> int:
+        return int((time.monotonic() - started) * 1000)
+
+    if workspace.kind not in spec.allowed_scopes:
+        _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                              grant_level="L0", provider="", outcome="denied", reason="scope_not_allowed",
+                              duration_ms=elapsed(), audit_fields=audit_fields)
+        return None, ExecutionResult("denied", "scope_not_allowed")
+
+    try:
+        clean_args = validate_arguments(spec, arguments)
+    except ValueError:
+        _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                              grant_level="L0", provider="", outcome="rejected", reason="invalid_arguments",
+                              duration_ms=elapsed(), audit_fields=audit_fields)
+        return None, ExecutionResult("rejected", "invalid_arguments")
+
+    resolved_key = settings().jina_api_key if api_key is None else api_key
+    if not search.is_valid_api_key(resolved_key):
+        grant = get_grant(session, owner, workspace, WEB_SEARCH, refresh=True)
+        if grant is None or not grant.enabled or grant.approved_at is None or grant.grant_level == "L0":
+            _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                                  grant_level="L0", provider="", outcome="denied", reason="grant_disabled",
+                                  duration_ms=elapsed(), audit_fields=audit_fields)
+            return None, ExecutionResult("denied", "grant_disabled")
+        _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                              grant_level=grant.grant_level, provider="", outcome="rejected",
+                              reason="provider_not_configured", duration_ms=elapsed(), audit_fields=audit_fields)
+        return None, ExecutionResult("error", "provider_not_configured")
+
+    status, eid, level, providers, raw_cfg, rev = _admit_db(
+        session, owner, workspace, WEB_SEARCH, actor=actor, reserve=True,
+    )
+    if status == "denied" or eid is None or rev is None:
+        if status == "rate_limited":
+            _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                                  grant_level=level, provider="", outcome="rejected", reason="rate_limited",
+                                  duration_ms=elapsed(), audit_fields=audit_fields)
+            return None, ExecutionResult("rejected", "rate_limited")
+        _record_app_execution(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                              grant_level="L0", provider="", outcome="denied", reason="grant_disabled",
+                              duration_ms=elapsed(), audit_fields=audit_fields)
+        return None, ExecutionResult("denied", "grant_disabled")
+
+    try:
+        cfg = validate_config(spec, raw_cfg)
+    except PolicyError:
+        _finish_db(session, eid, rev, actor=actor, outcome="error", provider="", reason="invalid_config",
+                   duration_ms=elapsed())
+        _audit_only(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                    grant_level=level, provider="", outcome="error", reason="invalid_config",
+                    duration_ms=elapsed(), audit_fields=audit_fields)
+        return None, ExecutionResult("error", "provider_unavailable")
+
+    grant_max = int(cfg["max_results"])
+    req_max = clean_args.get("max_results")
+    effective_max = min(grant_max, int(req_max)) if req_max is not None else grant_max
+
+    return SearchAdmission(
+        execution_id=eid,
+        grant_revision=rev,
+        grant_level=level,
+        allowed_providers=tuple(providers),
+        query=clean_args["query"],
+        max_results=effective_max,
+        timeout_seconds=spec.timeout_seconds,
+        started_monotonic=started,
+    ), None
+
+
+def finish_search(session: Session, owner: Owner, workspace: Workspace, admission: SearchAdmission,
+                  report: search.SearchReport | None, *, actor: str = "owner",
+                  error_reason: str = "provider_unavailable",
+                  audit_fields: dict[str, Any] | None = None,
+                  expected_session_epoch: int | None = None) -> ExecutionResult:
+    """Phase 3 for web search: atomically verify grant_revision & epoch under DB locks before releasing data."""
+    duration_ms = int((time.monotonic() - admission.started_monotonic) * 1000)
+    desired_outcome = "ok" if report is not None else "error"
+    desired_provider = report.provider if report is not None else ""
+    desired_reason = "ok" if report is not None else error_reason
+    final_status = _finish_db(
+        session, admission.execution_id, admission.grant_revision,
+        actor=actor, outcome=desired_outcome, provider=desired_provider,
+        reason=desired_reason, duration_ms=duration_ms,
+        expected_session_epoch=expected_session_epoch,
+    )
+    if final_status == "revoked":
+        _audit_only(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                    grant_level=admission.grant_level, provider=desired_provider,
+                    outcome="denied", reason="revoked_in_flight", duration_ms=duration_ms,
+                    audit_fields=audit_fields)
+        return ExecutionResult("denied", "revoked_in_flight")
+    if final_status == "interrupted":
+        _audit_only(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                    grant_level=admission.grant_level, provider=desired_provider,
+                    outcome="error", reason="interrupted", duration_ms=duration_ms,
+                    audit_fields=audit_fields)
+        return ExecutionResult("error", "interrupted")
+    if final_status != "ok" or report is None:
+        _audit_only(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                    grant_level=admission.grant_level, provider="", outcome="error",
+                    reason=desired_reason, duration_ms=duration_ms, audit_fields=audit_fields)
+        return ExecutionResult("error", desired_reason)
+    _audit_only(session, owner=owner, workspace=workspace, capability=WEB_SEARCH, actor=actor,
+                grant_level=admission.grant_level, provider=report.provider, outcome="ok",
+                reason="ok", duration_ms=duration_ms, audit_fields=audit_fields)
+    return ExecutionResult("ok", "ok", provider=report.provider, data=report.to_dict(), durable_memory=False)
+
+
+def run_search(owner_id: uuid.UUID, workspace_id: uuid.UUID, arguments: dict[str, Any] | None = None, *,
+               actor: str = "owner", fetcher: search.Fetcher | None = None,
+               api_key: str | None = None,
+               audit_fields: dict[str, Any] | None = None,
+               pre_admit: Callable[[Session, Owner], None] | None = None,
+               expected_session_epoch: int | None = None) -> ExecutionResult:
+    """Single web search orchestration entry point with explicit transaction boundaries."""
+    with session_scope() as session:
+        owner = session.get(Owner, owner_id)
+        workspace = session.get(Workspace, workspace_id)
+        if owner is None or workspace is None:
+            return ExecutionResult("denied", "grant_disabled")
+        if pre_admit is not None:
+            pre_admit(session, owner)
+        admission, denied = admit_search(session, owner, workspace, arguments, actor=actor,
+                                         api_key=api_key, audit_fields=audit_fields)
+    if denied is not None or admission is None:
+        return denied or ExecutionResult("denied", "grant_disabled")
+
+    def authorize_next(provider: str, remaining_s: float) -> bool:
+        return _capability_provider_still_allowed(
+            owner_id, workspace_id, WEB_SEARCH, admission.grant_revision, provider, remaining_s,
+            actor=actor, expected_session_epoch=expected_session_epoch,
+        )
+
+    def guard_for(provider: str) -> search.DispatchGuard:
+        def make_guard(remaining_s: float) -> contextlib.AbstractContextManager[bool]:
+            return _capability_dispatch_guard(
+                owner_id, workspace_id, WEB_SEARCH, admission.grant_revision, provider,
+                actor=actor, timeout_s=remaining_s, expected_session_epoch=expected_session_epoch,
+            )
+        return make_guard
+
+    resolved_key = settings().jina_api_key if api_key is None else api_key
+    error_reason = "provider_unavailable"
+    try:
+        report: search.SearchReport | None = search.fetch_search(
+            query=admission.query,
+            max_results=admission.max_results,
+            allowed_providers=admission.allowed_providers,
+            api_key=resolved_key,
+            timeout=admission.timeout_seconds,
+            fetcher=fetcher,
+            authorize_provider=authorize_next,
+            dispatch_guard_for=guard_for,
+        )
+    except search.SearchError as err:
+        report = None
+        if str(err) in ("provider_not_configured", "provider_auth_failed", "provider_rate_limited",
+                        "deadline_exceeded"):
+            error_reason = str(err)
+    except Exception:
+        report = None
+
+    with session_scope() as session:
+        owner = session.get(Owner, owner_id)
+        workspace = session.get(Workspace, workspace_id)
+        if owner is None or workspace is None:
+            return ExecutionResult("error", "provider_unavailable")
+        return finish_search(
+            session, owner, workspace, admission, report, actor=actor,
+            error_reason=error_reason, audit_fields=audit_fields,
+            expected_session_epoch=expected_session_epoch,
+        )
+
+
 def execute(session: Session, owner: Owner, workspace: Workspace, capability: str,
             arguments: dict[str, Any] | None = None, *, actor: str = "owner",
             approval_id: uuid.UUID | None = None, approval_nonce: str | None = None,
@@ -841,9 +1097,9 @@ def execute(session: Session, owner: Owner, workspace: Workspace, capability: st
             audit_fields: dict[str, Any] | None = None) -> ExecutionResult:
     """Enforce registry, scope, grant level, bound approval and rate limits for local capabilities.
 
-    External HTTP capabilities (weather.forecast) MUST use run_weather() so DNS/TLS connection setup
-    and HTTP response reads run outside database transactions while only the brief HTTP request-write
-    step runs inside the dispatch lock transaction.
+    External HTTP capabilities (weather.forecast, web.search) MUST use run_weather() / run_search()
+    so DNS/TLS connection setup and HTTP response reads run outside database transactions while only
+    the brief HTTP request-write step runs inside the dispatch lock transaction.
     """
     started = time.monotonic()
 
@@ -863,6 +1119,9 @@ def execute(session: Session, owner: Owner, workspace: Workspace, capability: st
 
     if spec.name == WEATHER:
         raise PolicyError("Use run_weather() so weather connection setup and response reads run outside "
+                          "a single database transaction.")
+    if spec.name == WEB_SEARCH:
+        raise PolicyError("Use run_search() so search connection setup and response reads run outside "
                           "a single database transaction.")
 
     if workspace.kind not in spec.allowed_scopes:

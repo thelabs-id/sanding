@@ -22,7 +22,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
-from .. import capabilities, logsafe, measures, memory, security, services, weather
+from .. import capabilities, logsafe, measures, memory, search, security, services, weather
 from ..config import settings
 from ..db import session_factory
 from ..models import Heartbeat, Owner
@@ -754,6 +754,7 @@ def capabilities_page(request: Request, owner=Depends(current_owner), session=De
         level_labels=capabilities.LEVEL_LABELS, level_rank=capabilities.LEVEL_RANK,
         weather_ui=weather_ui, weather_preset_groups=weather.PRESET_GROUPS,
         weather_custom_value=weather.CUSTOM_LOCATION_VALUE,
+        jina_configured=search.is_valid_api_key(settings().jina_api_key),
     )
 
 
@@ -762,7 +763,7 @@ def capability_grant_save(
     request: Request, capability: str, enabled: str = Form(""), grant_level: str = Form("L0"),
     providers: list[str] = Form([]), max_calls_per_hour: str = Form(""), location: str = Form(""),
     custom_location: str = Form(""), latitude: str = Form(""), longitude: str = Form(""),
-    terms_reviewed: str = Form(""), action: str = Form("save"), csrf: str = Form(""),
+    max_results: str = Form(""), terms_reviewed: str = Form(""), action: str = Form("save"), csrf: str = Form(""),
     owner=Depends(current_owner), session=Depends(db),
 ):
     check_csrf(request, csrf)
@@ -808,6 +809,8 @@ def capability_grant_save(
     config: dict[str, object] = {}
     if capability == capabilities.WEATHER:
         config = weather.resolve_location_config(location, custom_location, latitude, longitude)
+    elif capability == capabilities.WEB_SEARCH:
+        config = {"max_results": max_results.strip() or spec.default_config["max_results"]}
     try:
         max_calls = int(max_calls_per_hour.strip() or spec.default_max_calls_per_hour) if is_enabled else None
         capabilities.save_grant(
@@ -845,6 +848,39 @@ def capability_weather_test(request: Request, csrf: str = Form(""), owner=Depend
     else:
         flash(request, f"Weather check {result.outcome}: {result.reason.replace('_', ' ')}.", "error")
     return back("/capabilities")
+
+
+@app.post("/capabilities/web.search/test")
+def capability_search_test(
+    request: Request, query: str = Form(""), csrf: str = Form(""),
+    owner=Depends(current_owner), session=Depends(db),
+):
+    check_csrf(request, csrf)
+    owner_id = owner.id
+    workspace_id = services.personal_workspace(session, owner).id
+    expected_epoch = int(request.session.get("epoch", -1))
+    session.commit()
+    result = capabilities.run_search(
+        owner_id, workspace_id, {"query": query}, actor="owner",
+        pre_admit=lambda s, o: _verify_session_locked(request, s, o),
+        expected_session_epoch=expected_epoch,
+    )
+    if result.outcome == "ok":
+        items = result.data.get("results") or []
+        if items:
+            top = items[0]
+            title_short = str(top["title"])[:60] + ("…" if len(str(top["title"])) > 60 else "")
+            url_short = str(top["url"])[:90] + ("…" if len(str(top["url"])) > 90 else "")
+            msg = f"Search ({result.provider}): {len(items)} result(s) — Top: {title_short} ({url_short})"
+            # Keep the signed session cookie well under the 4 KiB browser limit even for multi-byte UTF-8.
+            while len(msg.encode("utf-8")) > 280:
+                msg = msg[:-2] + "…"
+            flash(request, msg)
+        else:
+            flash(request, f"Search ({result.provider}): no results found.")
+    else:
+        flash(request, f"Search check {result.outcome}: {result.reason.replace('_', ' ')}.", "error")
+    return back("/capabilities#cap-web-search")
 
 
 @app.post("/capabilities/reminders.create/request")

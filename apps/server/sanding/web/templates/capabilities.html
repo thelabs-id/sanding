@@ -60,7 +60,7 @@
             {% for p in spec.available_providers %}
             <label class="check">
               <input type="checkbox" name="providers" value="{{ p }}" {% if p in active_providers %}checked{% endif %}>
-              <span><span class="mono">{{ p }}</span>{% if p == 'open-meteo' %} — primary zero-account forecast{% elif p == 'met-no' %} — fallback zero-account forecast (MET Norway){% endif %}</span>
+              <span><span class="mono">{{ p }}</span>{% if p == 'open-meteo' %} — primary zero-account forecast{% elif p == 'met-no' %} — fallback zero-account forecast (MET Norway){% elif p == 'jina' %} — Jina AI Search API (<span class="mono">s.jina.ai</span>){% endif %}</span>
             </label>
             {% endfor %}
           </fieldset>
@@ -95,14 +95,27 @@
           </div>
           {% endif %}
 
+          {% if spec.name == 'web.search' %}
+          {% set search_cfg = grant.config if grant and grant.config else spec.default_config %}
+          <label>Max results per search
+            <input name="max_results" type="number" min="1" max="5" required value="{{ search_cfg.get('max_results', 5) }}">
+            <span class="hint">Returns concise titles, URLs and snippets only (no full-page scraping).</span>
+          </label>
+          {% if jina_configured %}
+          <p class="meta"><span class="status ok">JINA_PAYG_API_KEY configured on server</span></p>
+          {% else %}
+          <p class="callout warn">JINA_PAYG_API_KEY is missing or malformed in the server environment. Configure a valid single-line key in the server app environment file before testing or using search.</p>
+          {% endif %}
+          {% endif %}
+
           {% if grant and grant.approved_at %}
           <p class="callout approved">Approved {{ phrase(grant.approved_at, tz) }} ({{ grant.grant_level }}). Turning off clears this approval.</p>
           {% endif %}
           {% if spec.requires_external_terms %}
           <div class="callout">
-            <p>{% if grant and grant.approved_at %}Adding a new external weather provider also requires confirming terms and a recent sign-in.{% else %}Enabling this capability sends your configured coordinates to the selected public weather provider(s) and lets the robot share the forecast when asked. No external account or login is required.{% endif %}</p>
+            <p>{% if grant and grant.approved_at %}Adding a new external provider also requires confirming terms and a recent sign-in.{% elif spec.name == 'web.search' %}Enabling this capability sends your search queries to Jina AI (<span class="mono">s.jina.ai</span>) and lets the robot look up web information when asked. Search results never enter durable memory automatically.{% else %}Enabling this capability sends your configured coordinates to the selected public weather provider(s) and lets the robot share the forecast when asked. No external account or login is required.{% endif %}</p>
             <label class="check"><input type="checkbox" name="terms_reviewed" {% if is_weather and weather_ui.terms_reviewed %}checked{% endif %}>
-              <span>I approve sharing my configured location with the selected weather provider(s).</span></label>
+              <span>{% if spec.name == 'web.search' %}I approve sending search queries to the selected external search provider(s).{% else %}I approve sharing my configured location with the selected weather provider(s).{% endif %}</span></label>
           </div>
           {% endif %}
 
@@ -118,6 +131,14 @@
         <form method="post" action="/capabilities/weather.forecast/test" class="inline">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <button class="quiet small">Test weather now</button>
+        </form>
+        {% endif %}
+
+        {% if spec.name == 'web.search' and grant and grant.enabled %}
+        <form method="post" action="/capabilities/web.search/test" class="search-row">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input name="query" maxlength="200" required placeholder="Test web search query…">
+          <button class="quiet small">Test search</button>
         </form>
         {% endif %}
 

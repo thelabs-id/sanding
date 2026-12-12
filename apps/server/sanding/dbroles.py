@@ -538,7 +538,147 @@ REVOKE_V2 = (
         END $$""",
 )
 
-CURRENT = GRANTS_V1 + GRANTS_V2
+CURRENT_V2 = GRANTS_V1 + GRANTS_V2
+
+# V3: expand robot-accessible read-only capabilities to include web.search (Jina AI) and generalize
+# dispatch-lock functions across capabilities while keeping GRANTS_V1 and GRANTS_V2 frozen.
+ROBOT_CAPABILITIES_V3 = ("weather.forecast", "web.search")
+
+_ROBOT_CAPABILITY_ADMIT_V3 = """
+CREATE OR REPLACE FUNCTION public.sanding_robot_capability_admit(
+  p_owner uuid, p_workspace uuid, p_capability text
+) RETURNS TABLE(status text, execution_id uuid, grant_level text, allowed_providers jsonb, config jsonb, grant_revision uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+-- Narrow reservation interface for the robot tools role: only approved read-only capabilities
+-- (weather.forecast, web.search) in the owner's personal workspace, server-assigned clock_timestamp(),
+-- strict lock order (owners -> grant), and hourly quota across all admitted attempts.
+DECLARE
+  g public.capability_grants%ROWTYPE;
+  used integer;
+  stamp timestamptz;
+  eid uuid;
+BEGIN
+  IF p_capability NOT IN ('weather.forecast', 'web.search') THEN
+    RETURN QUERY SELECT 'denied'::text, NULL::uuid, 'L0'::text, '[]'::jsonb, '{}'::jsonb, NULL::uuid;
+    RETURN;
+  END IF;
+  PERFORM 1 FROM public.owners o WHERE o.id = p_owner FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'denied'::text, NULL::uuid, 'L0'::text, '[]'::jsonb, '{}'::jsonb, NULL::uuid;
+    RETURN;
+  END IF;
+  PERFORM 1 FROM public.workspaces w WHERE w.id = p_workspace AND w.owner_id = p_owner AND w.kind = 'personal';
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'denied'::text, NULL::uuid, 'L0'::text, '[]'::jsonb, '{}'::jsonb, NULL::uuid;
+    RETURN;
+  END IF;
+  UPDATE public.capability_grants cg SET updated_at = cg.updated_at
+    WHERE cg.owner_id = p_owner AND cg.workspace_id = p_workspace AND cg.capability = p_capability
+      AND cg.enabled AND cg.approved_at IS NOT NULL AND cg.grant_level <> 'L0'
+    RETURNING * INTO g;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'denied'::text, NULL::uuid, 'L0'::text, '[]'::jsonb, '{}'::jsonb, NULL::uuid;
+    RETURN;
+  END IF;
+  stamp := clock_timestamp();
+  SELECT count(*) INTO used FROM public.capability_executions e
+    WHERE e.owner_id = p_owner AND e.workspace_id = p_workspace
+      AND e.capability = p_capability
+      AND (e.outcome IN ('pending', 'ok', 'error') OR (e.outcome = 'denied' AND e.reason = 'revoked_in_flight'))
+      AND e.created_at >= stamp - interval '1 hour';
+  IF used >= g.max_calls_per_hour THEN
+    RETURN QUERY SELECT 'rate_limited'::text, NULL::uuid, g.grant_level::text, g.allowed_providers, g.config, g.revision;
+    RETURN;
+  END IF;
+  eid := gen_random_uuid();
+  INSERT INTO public.capability_executions
+    (id, owner_id, workspace_id, capability, actor, grant_level, provider, outcome, reason, duration_ms, created_at)
+  VALUES
+    (eid, p_owner, p_workspace, p_capability, 'robot_tool', g.grant_level, '', 'pending', 'in_flight', 0, stamp);
+  RETURN QUERY SELECT 'admitted'::text, eid, g.grant_level::text, g.allowed_providers, g.config, g.revision;
+END
+$fn$"""
+
+_ROBOT_CAPABILITY_LOCK_DISPATCH_V3 = """
+CREATE OR REPLACE FUNCTION public.sanding_robot_capability_lock_dispatch(
+  p_owner uuid, p_workspace uuid, p_capability text, p_grant_revision uuid, p_provider text
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE
+  g public.capability_grants%ROWTYPE;
+BEGIN
+  IF p_capability NOT IN ('weather.forecast', 'web.search') THEN RETURN false; END IF;
+  PERFORM 1 FROM public.owners o WHERE o.id = p_owner FOR KEY SHARE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  SELECT * INTO g FROM public.capability_grants cg
+    WHERE cg.owner_id = p_owner AND cg.workspace_id = p_workspace
+      AND cg.capability = p_capability
+    FOR SHARE;
+  IF NOT FOUND OR NOT g.enabled OR g.approved_at IS NULL OR g.grant_level = 'L0'
+     OR g.revision IS DISTINCT FROM p_grant_revision
+     OR NOT (g.allowed_providers ? coalesce(p_provider, '')) THEN
+    RETURN false;
+  END IF;
+  RETURN true;
+END
+$fn$"""
+
+_APP_CAPABILITY_LOCK_DISPATCH_V3 = """
+CREATE OR REPLACE FUNCTION public.sanding_app_capability_lock_dispatch(
+  p_owner uuid, p_workspace uuid, p_capability text, p_grant_revision uuid, p_provider text,
+  p_expected_epoch integer DEFAULT NULL
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE
+  cur_epoch integer;
+  g public.capability_grants%ROWTYPE;
+BEGIN
+  IF p_capability NOT IN ('weather.forecast', 'web.search') THEN RETURN false; END IF;
+  SELECT o.session_epoch INTO cur_epoch FROM public.owners o WHERE o.id = p_owner FOR SHARE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  IF p_expected_epoch IS NOT NULL AND cur_epoch IS DISTINCT FROM p_expected_epoch THEN
+    RETURN false;
+  END IF;
+  SELECT * INTO g FROM public.capability_grants cg
+    WHERE cg.owner_id = p_owner AND cg.workspace_id = p_workspace
+      AND cg.capability = p_capability
+    FOR SHARE;
+  IF NOT FOUND OR NOT g.enabled OR g.approved_at IS NULL OR g.grant_level = 'L0'
+     OR g.revision IS DISTINCT FROM p_grant_revision
+     OR NOT (g.allowed_providers ? coalesce(p_provider, '')) THEN
+    RETURN false;
+  END IF;
+  RETURN true;
+END
+$fn$"""
+
+GRANTS_V3 = (
+    *_policy("robot_capability_grants", "capability_grants",
+             f"FOR SELECT TO {TOOLS} USING (capability IN ('weather.forecast', 'web.search') AND enabled "
+             "AND approved_at IS NOT NULL AND grant_level <> 'L0')"),
+    _ROBOT_CAPABILITY_ADMIT_V3,
+    # Keep V2 4-arg/5-arg weather-only lock_dispatch signatures intact so a code-only rollback
+    # against schema 0008 continues dispatching weather without downtime.
+    _ROBOT_CAPABILITY_LOCK_DISPATCH_V3,
+    _APP_CAPABILITY_LOCK_DISPATCH_V3,
+    "REVOKE ALL ON FUNCTION public.sanding_robot_capability_admit(uuid, uuid, text) FROM PUBLIC",
+    "REVOKE ALL ON FUNCTION public.sanding_robot_capability_lock_dispatch(uuid, uuid, text, uuid, text) FROM PUBLIC",
+    "REVOKE ALL ON FUNCTION public.sanding_app_capability_lock_dispatch(uuid, uuid, text, uuid, text, integer) FROM PUBLIC",
+    f"GRANT EXECUTE ON FUNCTION public.sanding_robot_capability_admit(uuid, uuid, text) TO {APP}, {TOOLS}",
+    f"GRANT EXECUTE ON FUNCTION public.sanding_robot_capability_lock_dispatch(uuid, uuid, text, uuid, text) TO {APP}, {TOOLS}",
+    f"GRANT EXECUTE ON FUNCTION public.sanding_app_capability_lock_dispatch(uuid, uuid, text, uuid, text, integer) TO {APP}",
+)
+
+REVOKE_V3 = (
+    "DROP FUNCTION IF EXISTS public.sanding_robot_capability_lock_dispatch(uuid, uuid, text, uuid, text)",
+    "DROP FUNCTION IF EXISTS public.sanding_app_capability_lock_dispatch(uuid, uuid, text, uuid, text, integer)",
+    _ROBOT_CAPABILITY_ADMIT,
+    "REVOKE ALL ON FUNCTION public.sanding_robot_capability_admit(uuid, uuid, text) FROM PUBLIC",
+    f"GRANT EXECUTE ON FUNCTION public.sanding_robot_capability_admit(uuid, uuid, text) TO {APP}, {TOOLS}",
+    *_policy("robot_capability_grants", "capability_grants",
+             f"FOR SELECT TO {TOOLS} USING (capability = 'weather.forecast' AND enabled "
+             "AND approved_at IS NOT NULL AND grant_level <> 'L0')"),
+)
+
+CURRENT = GRANTS_V1 + GRANTS_V2 + GRANTS_V3
 
 
 def apply(conn: Connection, statements: tuple[str, ...] = CURRENT) -> None:

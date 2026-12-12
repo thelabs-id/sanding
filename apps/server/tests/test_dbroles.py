@@ -271,6 +271,7 @@ TOOLS_REFUSED = [
     "SELECT gen_random_uuid(), owner_id, id, 'reminders.create', 'robot_tool', 'L1', '', 'ok', 'ok', 0 FROM workspaces LIMIT 1",
     "SELECT * FROM public.sanding_app_capability_admit(gen_random_uuid(), gen_random_uuid(), 'weather.forecast', true)",
     "SELECT public.sanding_app_capability_lock_dispatch(gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'open-meteo', 0)",
+    "SELECT public.sanding_app_capability_lock_dispatch(gen_random_uuid(), gen_random_uuid(), 'weather.forecast', gen_random_uuid(), 'open-meteo', 0)",
     "SELECT public.sanding_sweep_stale_executions(0)",
     "CREATE TABLE intruder (id int)",
 ]

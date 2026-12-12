@@ -20,7 +20,7 @@ Secrets stay out of Git and out of the images. They live in root-owned files tha
 | File | Variables |
 |---|---|
 | `/etc/sanding/postgres.env` | `POSTGRES_PASSWORD` |
-| `/etc/sanding/app.env` | `DATABASE_URL` (the `sanding_app` role), `SANDING_SECRET_KEY` (session signing), `SANDING_DATA_KEY` (Fernet key for stored TOTP secrets), `SANDING_TIMEZONE`, `SANDING_MCP_OWNER` |
+| `/etc/sanding/app.env` | `DATABASE_URL` (the `sanding_app` role), `SANDING_SECRET_KEY` (session signing), `SANDING_DATA_KEY` (Fernet key for stored TOTP secrets), `SANDING_TIMEZONE`, `SANDING_MCP_OWNER`, optional `JINA_PAYG_API_KEY` (Jina AI Search API key; cleared on `worker` and `migrate`) |
 | `/etc/sanding/mcp.env` | `MCP_ENDPOINT`, the StackChan World access point address, which is a credential; `DATABASE_URL` (the `sanding_tools` role) |
 | `/etc/sanding/migrate.env` | `DATABASE_URL` (the database owner), used only by the `migrate` service |
 
@@ -54,7 +54,7 @@ Each service connects with only the rights it needs (`apps/server/sanding/dbrole
 |---|---|---|
 | `sanding` (owner) | `migrate`: migrations, `post-restore`, `set-password`, `reset-mfa`; backups | everything |
 | `sanding_app` | `api`, `worker`, CLI commands run through `api` | read and write data; add audit events and capability executions but never change or delete them; no schema changes |
-| `sanding_tools` | `mcp` and the robot's tool process | limited by the database, not only the code: row-level security shows it only robot-visible reminders, confirmed robot-visible memories, and enabled approved `weather.forecast` capability grants, and only while the owner's matching consent is on. It never reads the password hash, authenticator secret, reminder notes, capability approvals, capability executions or audit details, and has no direct writes to `capability_executions`. Its one memory write, `sanding_robot_suggest()`, queues a suggestion for the worker, and its capability admission/finish functions (`sanding_robot_capability_admit`/`finish`) enforce `weather.forecast` scope, server timestamps and the shared hourly quota. It writes only its own heartbeat and audit events |
+| `sanding_tools` | `mcp` and the robot's tool process | limited by the database, not only the code: row-level security shows it only robot-visible reminders, confirmed robot-visible memories, and enabled approved `weather.forecast` / `web.search` capability grants, and only while the owner's matching consent is on. It never reads the password hash, authenticator secret, reminder notes, capability approvals, capability executions or audit details, and has no direct writes to `capability_executions`. Its one memory write, `sanding_robot_suggest()`, queues a suggestion for the worker, and its capability admission/dispatch/finish functions enforce allowed read-only capability scope, server timestamps and the shared hourly quota. It writes only its own heartbeat and audit events |
 
 Migration 0006 creates the two roles without a login. Once, after deploying it, give them passwords and move each service to its role:
 ```sh
@@ -79,7 +79,7 @@ The `mcp` connector publishes `sanding_reminders` to the factory XiaoZhi agent. 
 
 The connector also publishes `sanding_preferences` (confirmed preferences, optionally narrowed by a topic) and `sanding_remember` (the robot suggests a preference the owner asked it to remember). They have their own switch and consent, **Settings → Robot memory**; reminder approval does not cover them. A suggestion waits on the **Memory** page and is never returned to the robot until the owner confirms it. Preferences marked private are never returned. Text that looks like a password, code or account number is refused from both the console and the robot.
 
-The connector also publishes `sanding_weather` (read-only current weather and 1–3 day forecast via zero-account Open-Meteo and optional MET Norway fallback). It stays off by default until enabled on the **Capabilities** page with a recent sign-in, location coordinates and explicit provider allowlist. External weather outputs never enter durable memory automatically, and `post-restore` disables all capability grants and expires pending approvals.
+The connector also publishes `sanding_weather` (read-only current weather and 1–3 day forecast via zero-account Open-Meteo and optional MET Norway fallback) and `sanding_search` (read-only web search via Jina AI Search `s.jina.ai`, requiring `JINA_PAYG_API_KEY` in `/etc/sanding/app.env`). Both stay off by default until enabled on the **Capabilities** page with a recent sign-in and explicit provider terms approval. External capability outputs never enter durable memory automatically, queries are never written to audit logs, and `post-restore` disables all capability grants and expires pending approvals.
 
 ## Backup and restore
 Backups are encrypted with [age](https://age-encryption.org) to a public key; the private key stays offline, so neither the VPS nor the offsite store can read them.

@@ -118,9 +118,10 @@ See [VISION.md](VISION.md) and [PRINCIPLES.md](PRINCIPLES.md).
   single-use approvals bound by SHA-256 hash and nonce to exact owner,
   workspace, capability and arguments (`CAP-01`, partial `CAP-02`/`UI-02`,
   `CAP-03`). Includes `sanding_weather` (zero-account Open-Meteo primary with
-  optional MET Norway fallback); external weather results never enter durable
-  memory automatically. Workspace settings and provider-usage views remain
-  planned for broader R2.
+  optional MET Norway fallback) and `sanding_search` (Jina AI Search via
+  `s.jina.ai` with server-side `JINA_PAYG_API_KEY`); external outputs never
+  enter durable memory automatically. Workspace settings and provider-usage
+  views remain planned for broader R2.
 - **Operations.** Docker Compose on one VPS. Nightly backups are encrypted with
   [age](https://age-encryption.org) to a key kept offline and copied offsite
   with rclone. A restore drill decrypts the newest backup into a throwaway

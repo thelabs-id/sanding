@@ -7,8 +7,18 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from sanding import capabilities, cli, mcp_tools, services, weather
-from sanding.models import CapabilityApproval, CapabilityExecution, CapabilityGrant, Memory, Reminder, Workspace
+from sanding import capabilities, cli, mcp_tools, search, services, weather
+from sanding.db import session_factory
+from sanding.models import (
+    AuditEvent,
+    CapabilityApproval,
+    CapabilityExecution,
+    CapabilityGrant,
+    Memory,
+    Owner,
+    Reminder,
+    Workspace,
+)
 from sanding.scheduling import utcnow
 from sanding.web.app import app
 
@@ -1407,3 +1417,411 @@ def test_weather_location_preset_options_and_auto_fill(session):
         "csrf": "wrong", "action": "fill", "location": "Bandung",
     })
     assert bad_csrf.status_code == 403
+
+
+JINA_OK = json.dumps({
+    "code": 200,
+    "status": 20000,
+    "data": [
+        {
+            "title": "Open-Meteo\x07 Weather API",
+            "url": "https://open-meteo.com/",
+            "description": "Free weather\nAPI with no key required.",
+            "content": "",
+        },
+        {
+            "title": "Bad Scheme",
+            "url": "javascript:alert(1)",
+            "description": "must be filtered",
+        },
+        {
+            "title": "Duplicate URL",
+            "url": "https://open-meteo.com/",
+            "description": "ignored duplicate",
+        },
+        {
+            "title": "Jina AI Search",
+            "url": "https://jina.ai/",
+            "description": "Search API returning LLM-friendly JSON results.",
+        },
+    ],
+}).encode("utf-8")
+
+
+def test_web_search_capability_policy_sanitization_and_mcp_tool(session):
+    """web.search is deny-by-default, enforces L1/rate-limit/key/revocation, sanitizes output and never audits query."""
+    owner = make_owner(session)
+    ws = services.personal_workspace(session, owner)
+    owner_id, ws_id = owner.id, ws.id
+    session.commit()
+
+    # execute() rejects web.search directly so HTTP never runs inside a single DB transaction.
+    with pytest.raises(capabilities.PolicyError):
+        capabilities.execute(session, owner, ws, capabilities.WEB_SEARCH, {"query": "test"})
+
+    # Denied by default (both direct and via MCP tool).
+    denied = mcp_tools.search_for(
+        owner.username, mcp_tools.clean_fields({"query": "x"}, mcp_tools.DECLARED[mcp_tools.SEARCH]),
+        query="jakarta traffic", api_key="jina_fake_key",
+    )
+    assert denied["available"] is False and "turned off" in denied["message"]
+
+    # Enabling requires fresh auth + terms review.
+    with pytest.raises(capabilities.PolicyError):
+        capabilities.save_grant(session, owner, ws, capabilities.WEB_SEARCH, enabled=True, grant_level="L1",
+                                allowed_providers=["jina"], terms_reviewed=False, fresh_auth=True)
+    with pytest.raises(capabilities.PolicyError):
+        capabilities.save_grant(session, owner, ws, capabilities.WEB_SEARCH, enabled=True, grant_level="L1",
+                                allowed_providers=["jina"], terms_reviewed=True, fresh_auth=False)
+
+    # Enable L1 with max_results=2 and hourly limit=2.
+    capabilities.save_grant(
+        session, owner, ws, capabilities.WEB_SEARCH, enabled=True, grant_level="L1",
+        allowed_providers=["jina"], config={"max_results": 2}, max_calls_per_hour=2,
+        terms_reviewed=True, fresh_auth=True,
+    )
+    session.commit()
+
+    # Missing or malformed (newline) API key fails closed without making an outbound call or burning quota.
+    called: list[str] = []
+
+    def recording_fetcher(url: str, body: bytes, timeout: float, headers: dict[str, str]) -> bytes:
+        called.append(url)
+        assert headers["Authorization"] == "Bearer jina_test_token"
+        assert headers["X-Respond-With"] == "no-content"
+        assert headers["Accept"] == "application/json"
+        assert json.loads(body.decode("utf-8")) == {"q": "open meteo api"}
+        return JINA_OK
+
+    missing_key = capabilities.run_search(owner_id, ws_id, {"query": "open meteo api"},
+                                          fetcher=recording_fetcher, api_key="")
+    assert (missing_key.outcome, missing_key.reason) == ("error", "provider_not_configured")
+    bad_key = capabilities.run_search(owner_id, ws_id, {"query": "open meteo api"},
+                                      fetcher=recording_fetcher, api_key="jina_secret\r\nX-Evil: 1")
+    assert (bad_key.outcome, bad_key.reason) == ("error", "provider_not_configured")
+    assert called == []
+
+    # Valid calls via robot MCP tool succeed up to the full hourly quota (2) and sanitize results.
+    for _ in range(2):
+        res = mcp_tools.search_for(
+            owner.username,
+            mcp_tools.clean_fields({"query": "open meteo api", "max_results": 5}, mcp_tools.DECLARED[mcp_tools.SEARCH]),
+            query="open meteo api", max_results=5, fetcher=recording_fetcher, api_key="jina_test_token",
+        )
+        assert res["available"] is True and res["provider"] == "jina" and res["durable_memory"] is False
+        assert res["untrusted_external_data"] is True
+        assert len(res["results"]) == 2  # capped by grant config max_results=2
+        assert res["results"][0]["title"] == "Open-Meteo Weather API"
+        assert res["results"][0]["url"] == "https://open-meteo.com/"
+        assert res["results"][1]["title"] == "Jina AI Search"
+        assert all(not r["url"].startswith("javascript:") for r in res["results"])
+
+    # Hourly quota (2) is now exhausted.
+    limited = mcp_tools.search_for(
+        owner.username,
+        mcp_tools.clean_fields({"query": "third"}, mcp_tools.DECLARED[mcp_tools.SEARCH]),
+        query="third", fetcher=recording_fetcher, api_key="jina_test_token",
+    )
+    assert limited["available"] is False and "hourly limit" in limited["message"]
+
+    # Query text and API key never appear in AuditEvent or CapabilityExecution rows.
+    session.expire_all()
+    for ev in session.scalars(select(AuditEvent)):
+        blob = json.dumps(ev.detail)
+        assert "open meteo api" not in blob and "jina_test_token" not in blob and "jina_secret" not in blob
+    for ex in session.scalars(select(CapabilityExecution)):
+        assert "open meteo api" not in ex.reason and "jina_test_token" not in ex.reason
+    assert session.scalars(select(Memory)).all() == []
+
+
+def test_web_search_console_route_and_in_flight_revocation(session, monkeypatch):
+    """Console enables & tests web.search (including huge CJK titles); revoking mid-flight withholds results."""
+    owner = make_owner(session)
+    ws = services.personal_workspace(session, owner)
+    owner_id, ws_id = owner.id, ws.id
+    client = TestClient(app, base_url="https://testserver")
+    login(client)
+
+    page = client.get("/capabilities")
+    assert page.status_code == 200 and "Web search" in page.text and "sanding_search" in page.text
+
+    # Save enabled L1 grant via console.
+    saved = client.post("/capabilities/web.search/grant", data={
+        "csrf": csrf_of(page), "enabled": "on", "grant_level": "L1", "max_calls_per_hour": "15",
+        "providers": ["jina"], "max_results": "3", "terms_reviewed": "on",
+    })
+    assert saved.status_code == 200 and "Saved grant for Web search." in saved.text
+    assert 'action="/capabilities/web.search/test"' in saved.text
+
+    # Console test route runs web search using configured Jina key and displays top result.
+    monkeypatch.setattr(search, "default_fetch", lambda url, body, timeout, headers: JINA_OK)
+    monkeypatch.setenv("JINA_PAYG_API_KEY", "jina_console_test")
+    from sanding.config import settings as cfg_settings
+    cfg_settings.cache_clear()
+    try:
+        # Settings repr must never disclose jina_api_key.
+        assert "jina_console_test" not in repr(cfg_settings())
+
+        tested = client.post("/capabilities/web.search/test", data={
+            "csrf": csrf_of(saved), "query": "open meteo",
+        })
+        assert tested.status_code == 200
+        assert "Search (jina): 2 result(s)" in tested.text
+        assert "Open-Meteo Weather API" in tested.text
+
+        # Oversized multi-byte CJK title & URL stays bounded inside the session cookie (< 4 KiB).
+        cjk_payload = json.dumps({
+            "code": 200, "status": 20000,
+            "data": [{"title": "天" * 200, "url": "https://example.com/" + ("気" * 400), "description": "desc"}],
+        }).encode("utf-8")
+        monkeypatch.setattr(search, "default_fetch", lambda url, body, timeout, headers: cjk_payload)
+        cjk_resp = client.post("/capabilities/web.search/test", data={
+            "csrf": csrf_of(tested), "query": "weather",
+        }, follow_redirects=False)
+        assert cjk_resp.status_code == 303
+        set_cookie = cjk_resp.headers.get("set-cookie", "")
+        assert len(set_cookie.encode("utf-8")) < 2048
+
+        # Malformed API key (embedded space) shows warning badge on /capabilities, not configured.
+        monkeypatch.setenv("JINA_PAYG_API_KEY", "jina bad key")
+        cfg_settings.cache_clear()
+        bad_key_page = client.get("/capabilities")
+        assert "JINA_PAYG_API_KEY is missing or malformed" in bad_key_page.text
+        assert "JINA_PAYG_API_KEY configured on server" not in bad_key_page.text
+        bad_test = client.post("/capabilities/web.search/test", data={
+            "csrf": csrf_of(bad_key_page), "query": "test",
+        })
+        assert bad_test.status_code == 200 and "provider not configured" in bad_test.text
+        assert "provider_not_configured" in bad_test.text
+    finally:
+        cfg_settings.cache_clear()
+
+    # Revoking grant during fetch withholds search results at finalization.
+    def revoke_mid_fetch(url: str, body: bytes, timeout: float, headers: dict[str, str]) -> bytes:
+        s = session_factory()()
+        try:
+            o = s.get(Owner, owner_id)
+            w = s.get(Workspace, ws_id)
+            assert o is not None and w is not None
+            capabilities.save_grant(s, o, w, capabilities.WEB_SEARCH, enabled=False, grant_level="L0")
+            s.commit()
+        finally:
+            s.close()
+        return JINA_OK
+
+    revoked = capabilities.run_search(owner_id, ws_id, {"query": "mid flight"},
+                                      fetcher=revoke_mid_fetch, api_key="jina_test_token")
+    assert (revoked.outcome, revoked.reason) == ("denied", "revoked_in_flight") and revoked.data == {}
+
+
+def test_web_search_locked_production_dispatch_path(session, monkeypatch):
+    """End-to-end test of _fetch_jina_direct + _capability_dispatch_guard for both owner and robot_tool."""
+    import http.client
+
+    owner = make_owner(session)
+    ws = services.personal_workspace(session, owner)
+    owner_id, ws_id = owner.id, ws.id
+    capabilities.save_grant(
+        session, owner, ws, capabilities.WEB_SEARCH, enabled=True, grant_level="L1",
+        allowed_providers=["jina"], config={"max_results": 3}, max_calls_per_hour=10,
+        terms_reviewed=True, fresh_auth=True,
+    )
+    session.commit()
+
+    requests_sent: list[tuple[str, str]] = []
+
+    class FakeHTTPSConn:
+        def __init__(self, host, port=443, timeout=None, context=None):
+            self.host = host
+            self.timeout = timeout
+            self.sock = None
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            requests_sent.append((method, self.host))
+
+        def getresponse(self):
+            class Resp:
+                status = 200
+
+                def __init__(self):
+                    self._done = False
+
+                def read1(self, n):
+                    if self._done:
+                        return b""
+                    self._done = True
+                    return JINA_OK
+
+                def close(self):
+                    pass
+
+            return Resp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", FakeHTTPSConn)
+
+    # Console (owner) path executes 6-arg sanding_app_capability_lock_dispatch with 'web.search'.
+    r_owner = capabilities.run_search(owner_id, ws_id, {"query": "prod owner path"},
+                                      actor="owner", api_key="jina_prod_test",
+                                      expected_session_epoch=owner.session_epoch)
+    assert r_owner.outcome == "ok" and len(r_owner.data["results"]) == 2
+
+    # Robot path executes 5-arg sanding_robot_capability_lock_dispatch with 'web.search'.
+    r_robot = capabilities.run_search(owner_id, ws_id, {"query": "prod robot path"},
+                                      actor="robot_tool", api_key="jina_prod_test")
+    assert r_robot.outcome == "ok" and len(r_robot.data["results"]) == 2
+    assert requests_sent == [("POST", "s.jina.ai"), ("POST", "s.jina.ai")]
+
+    # V2 4-arg / 5-arg weather-only lock_dispatch signatures remain available under migration 0008 for safe rollback.
+    from sqlalchemy import text as sa_text
+
+    wgrant = capabilities.save_grant(
+        session, owner, ws, capabilities.WEATHER, enabled=True, grant_level="L1",
+        allowed_providers=["open-meteo"], terms_reviewed=True, fresh_auth=True,
+    )
+    session.commit()
+    assert session.scalar(
+        sa_text("SELECT public.sanding_robot_capability_lock_dispatch(:o, :w, :rev, 'open-meteo')"),
+        {"o": owner_id, "w": ws_id, "rev": wgrant.revision},
+    ) is True
+    assert session.scalar(
+        sa_text("SELECT public.sanding_app_capability_lock_dispatch(:o, :w, :rev, 'open-meteo', :ep)"),
+        {"o": owner_id, "w": ws_id, "rev": wgrant.revision, "ep": owner.session_epoch},
+    ) is True
+
+
+def test_search_client_sanitization_security_and_detached_timeout():
+    """Verify malformed URL skipping, Unicode Cf/Cc stripping, key chain suppression and non-blocking timeout."""
+    import threading
+    import time
+
+    # Malformed URL & escaped lone surrogate URL skipped; bidi/ZWSP/C1/lone surrogate stripped from text.
+    mixed = (
+        b'{"code":200,"data":['
+        b'{"title":"Broken","url":"https://[broken","description":"skip me"},'
+        b'{"title":"NoHost","url":"https://:443/path","description":"skip me"},'
+        b'{"title":"BadPort","url":"https://example.org:bad/path","description":"skip me"},'
+        b'{"title":"SurrogateURL","url":"https://example.org/\\ud800","description":"skip me"},'
+        b'{"title":"Valid\\u202e\\u200b\\u0085\\ud800Title","url":"https://example.org/ok","description":"Clean\\u2066\\udc00 text"}'
+        b']}'
+    )
+    report = search.parse_jina_response(mixed, query="q", max_results=3)
+    assert len(report.results) == 1
+    assert report.results[0].title == "Valid Title"
+    assert report.results[0].snippet == "Clean text"
+    assert report.results[0].url == "https://example.org/ok"
+    # Verify sanitized output encodes cleanly to UTF-8 without UnicodeEncodeError.
+    report.results[0].title.encode("utf-8")
+    report.results[0].snippet.encode("utf-8")
+
+    # Non-finite JSON, bad container, disallowed host, and redirect refusal.
+    with pytest.raises(search.SearchError, match="non_finite_json"):
+        search.parse_jina_response(b'{"data":[{"score": NaN}]}', query="q", max_results=3)
+    with pytest.raises(search.SearchError, match="malformed_jina_data"):
+        search.parse_jina_response(b'{"data":"not-a-list"}', query="q", max_results=3)
+    with pytest.raises(search.SearchError, match="provider_host_disallowed"):
+        search._fetch_jina_direct("https://evil.example/", b"{}", 1.0, {})
+
+    class RedirectConn:
+        timeout = 1.0
+        sock = None
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            pass
+
+        def getresponse(self):
+            class Resp:
+                status = 302
+
+                def close(self):
+                    pass
+
+            return Resp()
+
+        def close(self):
+            pass
+
+    with pytest.raises(search.SearchError, match="redirect_refused"):
+        search._post_with_deadline(RedirectConn(), "/", b"{}", {}, timeout=2.0)  # type: ignore[arg-type]
+
+    # Transport ValueError carrying secret header is NOT chained into __cause__ / __context__.
+    class LeakConn:
+        timeout = 1.0
+        sock = None
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            raise ValueError("Invalid header value 'Bearer jina_top_secret'")
+
+        def close(self):
+            pass
+
+    with pytest.raises(search.SearchError, match="provider_unavailable") as exc_info:
+        search._post_with_deadline(LeakConn(), "/", b"{}", {"Authorization": "Bearer jina_top_secret"}, timeout=2.0)  # type: ignore[arg-type]
+    assert exc_info.value.__cause__ is None
+    assert "jina_top_secret" not in str(exc_info.value)
+
+    # Detached Connection: close socket with a blocking resp.close() does NOT block timeout cleanup.
+    unblock = threading.Event()
+    shutdown_called = threading.Event()
+
+    class FakeSock:
+        def settimeout(self, t):
+            pass
+
+        def shutdown(self, how):
+            shutdown_called.set()
+            unblock.set()
+
+        def close(self):
+            unblock.set()
+
+    class DetachedSlowConn:
+        timeout = 1.0
+
+        def __init__(self):
+            self.sock = None
+            self._real_sock = FakeSock()
+
+        def connect(self):
+            self.sock = self._real_sock
+
+        def request(self, method, path, body=None, headers=None):
+            pass
+
+        def getresponse(self):
+            # Simulate Connection: close detaching conn.sock
+            self.sock = None
+
+            class Resp:
+                status = 200
+
+                def read1(self, n):
+                    unblock.wait(timeout=5.0)
+                    return b""
+
+                def close(self):
+                    # Would block if called from main thread while read1 holds BufferedReader lock!
+                    if not unblock.is_set():
+                        time.sleep(5.0)
+
+            return Resp()
+
+        def close(self):
+            pass
+
+    t0 = time.monotonic()
+    with pytest.raises(search.SearchError, match="deadline_exceeded"):
+        search._post_with_deadline(DetachedSlowConn(), "/", b"{}", {}, timeout=0.05)  # type: ignore[arg-type]
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5 and shutdown_called.is_set()
