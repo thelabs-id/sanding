@@ -28,6 +28,7 @@ def upgrade():
     sa.Column('owner_id', postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column('workspace_id', postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column('text', sa.String(length=280), nullable=False),
+    sa.Column('consent_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
     sa.ForeignKeyConstraint(['owner_id'], ['owners.id'], ondelete='CASCADE'),
     sa.ForeignKeyConstraint(['workspace_id'], ['workspaces.id'], ondelete='CASCADE'),

@@ -19,10 +19,12 @@ copy, so restoring an older dump again can never skip the review.
 
 import fcntl
 import json
+import logging
 import os
 import re
 import uuid
 from collections.abc import Iterable
+from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import case, delete, func, select
@@ -32,6 +34,8 @@ from sqlalchemy.orm import Session
 from .models import Memory, MemorySuggestion, Owner
 from .scheduling import utcnow
 from .services import NotFound, audit, lock_owner, personal_workspace
+
+log = logging.getLogger(__name__)
 
 MAX_TEXT = 280
 MAX_ROBOT_SUGGESTIONS_PER_DAY = 20  # counted from the audit trail: every accepted call uses one
@@ -270,34 +274,48 @@ def create_memory(session: Session, owner: Owner, text: str, *, source: str = "c
     return memory, True
 
 
-def file_suggestions(session: Session, limit: int = 50) -> int:
-    """Turn the robot's queued suggestions into candidates for the owner's review (run by the worker).
+SUGGESTION_TTL = timedelta(hours=1)  # a suggestion the worker could not file by then is dropped
+
+
+def file_next_suggestion(session: Session) -> bool:
+    """File the robot's oldest queued suggestion as a candidate for the owner's review (run by the
+    worker, one suggestion per transaction). Returns False when the queue is empty.
 
     This runs in its own transaction, never the robot's, so the robot cannot tell from its own
     transaction whether a suggestion matched a memory it may not see (dbroles.py). Consent is
-    checked again under the owner lock, and the app's text checks apply even to a suggestion that
-    reached the database directly. Returns the number of new candidates."""
-    queued = session.scalars(select(MemorySuggestion).order_by(MemorySuggestion.created_at).limit(limit)
-                             .with_for_update(skip_locked=True)).all()
-    filed = 0
-    for suggestion in queued:
-        session.delete(suggestion)
-        owner = session.get(Owner, suggestion.owner_id)
-        if owner is None:
-            continue
-        lock_owner(session, owner)
-        session.refresh(owner)
-        if not (owner.robot_memory_access and owner.robot_memory_approved_at):
-            continue  # consent was withdrawn after the robot suggested it
-        try:
-            with session.begin_nested():
-                _, created = create_memory(session, owner, suggestion.text, source="robot")
-        except ValueError:  # a secret-like or instruction-like text, or a duplicate saved meanwhile
-            audit(session, actor="worker", action="memory.suggestion", outcome="rejected", owner_id=owner.id,
-                  workspace_id=suggestion.workspace_id, reason="invalid")
-            continue
-        filed += created
-    return filed
+    checked again under the owner lock and must be the same approval the suggestion was made under,
+    and the app's text checks apply even to a suggestion that reached the database directly. A
+    suggestion that cannot be filed is dropped and audited, so it can never block the queue."""
+    suggestion = session.scalar(select(MemorySuggestion).order_by(MemorySuggestion.created_at).limit(1)
+                                .with_for_update(skip_locked=True))
+    if suggestion is None:
+        return False
+    session.delete(suggestion)
+    owner = session.get(Owner, suggestion.owner_id)
+    if owner is None:
+        return True
+    reason = ""
+    try:
+        with session.begin_nested():
+            lock_owner(session, owner)
+            session.refresh(owner)
+            if not owner.robot_memory_access or owner.robot_memory_approved_at != suggestion.consent_at:
+                reason = "consent_changed"
+            elif utcnow() - suggestion.created_at > SUGGESTION_TTL:
+                reason = "expired"
+            elif personal_workspace(session, owner).id != suggestion.workspace_id:
+                reason = "workspace_changed"
+            else:
+                create_memory(session, owner, suggestion.text, source="robot")
+    except (ValueError, NotFound):  # secret-like or instruction-like text, or a duplicate saved meanwhile
+        reason = "invalid"
+    except Exception:
+        log.warning("could not file a robot suggestion; dropped it", exc_info=False)
+        reason = "failed"
+    if reason:
+        audit(session, actor="worker", action="memory.suggestion", outcome="rejected", owner_id=owner.id,
+              workspace_id=suggestion.workspace_id, reason=reason)
+    return True
 
 
 def _record_edit(session: Session, memory: Memory) -> None:
@@ -337,6 +355,7 @@ def update_memory(session: Session, owner: Owner, memory_id, text: str, robot_vi
 
 
 def confirm_memory(session: Session, owner: Owner, memory_id) -> Memory:
+    lock_owner(session, owner)  # owner before memory, as everywhere (the worker files under the owner lock)
     memory = get_memory(session, owner, memory_id, lock=True)
     if memory.status != "active":
         memory.status, memory.review_reason, memory.confirmed_at = "active", "", utcnow()
@@ -346,6 +365,7 @@ def confirm_memory(session: Session, owner: Owner, memory_id) -> Memory:
 
 
 def delete_memory(session: Session, owner: Owner, memory_id) -> None:
+    lock_owner(session, owner)  # owner before memory, as everywhere
     memory = get_memory(session, owner, memory_id, lock=True)
     _ledger_append("delete", memory.id, memory.version)  # durable before the row goes
     audit(session, actor="owner", action="memory.delete", owner_id=owner.id, workspace_id=memory.workspace_id,

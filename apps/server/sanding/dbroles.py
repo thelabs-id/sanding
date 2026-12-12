@@ -60,19 +60,19 @@ _RLS_TABLES = ("reminders", "reminder_occurrences", "memories", "heartbeats", "a
 _SUGGEST = f"""
 CREATE OR REPLACE FUNCTION public.sanding_robot_suggest(p_owner uuid, p_text text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
--- The robot's only way to write a memory. Returns denied | invalid | limit | known (already active
--- and robot-visible, which the robot may read anyway) | saved. "saved" only queues the text: the
--- worker files it as a candidate for the owner's review in its own transaction, where it checks for
--- memories the robot may not see. So this transaction does the same work, and leaves the same
--- statistics, whether or not a guess matched a private memory. Every accepted call is audited
--- and counts toward the allowance.
+-- The robot's only way to write a memory. Returns denied | invalid | limit | saved. "saved" only
+-- queues the text: the worker files it as a candidate for the owner's review in its own transaction,
+-- where it checks for duplicates, including memories the robot may not see. This function never
+-- reads memories, so its work and statistics are the same whatever the text matches. Every accepted
+-- call is audited and counts toward the allowance.
 DECLARE
-  allowed boolean; ws uuid; used integer; stamp timestamptz; result text;
+  allowed boolean; approved timestamptz; ws uuid; used integer; stamp timestamptz;
 BEGIN
   -- A no-op update, not just a row lock: it serializes with revocation and console saves, and a
   -- concurrent call in a REPEATABLE READ snapshot fails instead of counting from a stale snapshot.
   UPDATE public.owners o SET updated_at = o.updated_at WHERE o.id = p_owner
-    RETURNING o.robot_memory_access AND o.robot_memory_approved_at IS NOT NULL INTO allowed;
+    RETURNING o.robot_memory_access AND o.robot_memory_approved_at IS NOT NULL, o.robot_memory_approved_at
+    INTO allowed, approved;
   IF allowed IS NOT TRUE THEN RETURN 'denied'; END IF;
   SELECT w.id INTO ws FROM public.workspaces w WHERE w.owner_id = p_owner AND w.kind = 'personal';
   IF ws IS NULL THEN RETURN 'denied'; END IF;
@@ -83,20 +83,16 @@ BEGIN
   -- the allowance window.
   stamp := clock_timestamp();
   SELECT count(*) INTO used FROM public.audit_events a WHERE a.owner_id = p_owner
-    AND a.action = '{SUGGEST_ACTION}' AND a.outcome = 'ok' AND a.at > stamp - interval '1 day';
+    AND a.action = '{SUGGEST_ACTION}' AND a.outcome = 'ok' AND a.at > stamp - interval '24 hours';
   IF used >= {SUGGEST_PER_DAY} THEN RETURN 'limit'; END IF;
-  IF EXISTS (SELECT 1 FROM public.memories m WHERE m.owner_id = p_owner AND m.workspace_id = ws
-               AND lower(m.text) = lower(p_text) AND m.status = 'active' AND m.robot_visible) THEN
-    result := 'known';
-  ELSE
-    INSERT INTO public.memory_suggestions (id, owner_id, workspace_id, text, created_at)
-      VALUES (gen_random_uuid(), p_owner, ws, p_text, stamp);
-    result := 'saved';
-  END IF;
+  -- Bound to the approval in force now: the worker drops it if consent was withdrawn meanwhile,
+  -- even if it was turned on again.
+  INSERT INTO public.memory_suggestions (id, owner_id, workspace_id, text, consent_at, created_at)
+    VALUES (gen_random_uuid(), p_owner, ws, p_text, approved, stamp);
   INSERT INTO public.audit_events (id, at, actor, action, outcome, owner_id, workspace_id, target_type, target_id, detail)
     VALUES (gen_random_uuid(), stamp, 'robot_tool', '{SUGGEST_ACTION}', 'ok', p_owner, ws, '', '',
-            jsonb_build_object('reason', CASE result WHEN 'known' THEN 'already_known' ELSE 'queued' END));
-  RETURN result;
+            jsonb_build_object('reason', 'queued'));
+  RETURN 'saved';
 END
 $fn$"""
 

@@ -13,7 +13,7 @@ import sys
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session, defer
 
@@ -51,14 +51,14 @@ def clean_fields(arguments, declared: frozenset[str] = DECLARED_FIELDS) -> dict:
     return {"argument_count": len(names), "undeclared_count": sum(name not in declared for name in names)}
 
 
-def reminder_consent(owner) -> object:
+def reminder_consent(owner) -> ColumnElement[bool]:
     """Evaluated inside each data query, so a revocation that commits mid-call takes effect at once."""
     # Select the id only: the robot tools' role cannot read every owner column (dbroles.py).
     return select(Owner.id).where(Owner.id == owner.id, Owner.robot_reminder_access.is_(True),
                                   Owner.robot_access_approved_at.is_not(None)).exists()
 
 
-def memory_consent(owner) -> object:
+def memory_consent(owner) -> ColumnElement[bool]:
     return select(Owner.id).where(Owner.id == owner.id, Owner.robot_memory_access.is_(True),
                                   Owner.robot_memory_approved_at.is_not(None)).exists()
 
@@ -126,10 +126,14 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
         except ValueError as error:
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": f"Not saved: {error}"}
-        # The database files the suggestion (dbroles.py): it locks the owner row and re-reads consent,
-        # so a revocation either commits first or waits; it counts the daily allowance from accepted
-        # calls, whatever they matched, so the robot cannot learn whether a guess matched a memory it
-        # cannot read; and it audits the accepted call.
+        # Whether the robot may already know it: every memory it can read, compared here, so the
+        # query is the same whatever the text is (dbroles.py).
+        readable = {t.lower() for t in session.scalars(select(Memory.text).where(
+            Memory.owner_id == owner.id, Memory.workspace_id == workspace.id, Memory.status == "active",
+            Memory.robot_visible.is_(True), memory_consent(owner)))}
+        # The database queues the suggestion (dbroles.py): it locks the owner row and re-reads consent,
+        # so a revocation either commits first or waits; it counts the daily allowance from every
+        # accepted call; and it audits the call. The worker files it for the owner's review.
         result = session.scalar(sa_text("SELECT public.sanding_robot_suggest(:owner, :text)"),
                                 {"owner": owner.id, "text": cleaned})
         if result == "denied":
@@ -139,10 +143,10 @@ def remember_for(username: str, fields: dict, preference=None) -> dict:
         if result == "limit":
             services.audit(session, outcome="rejected", reason="daily_limit", **common, **fields)
             return {"saved": False, "message": "Not saved: the robot has suggested enough preferences for today."}
-        if result not in ("saved", "known"):
+        if result != "saved":
             services.audit(session, outcome="rejected", reason="invalid", **common, **fields)
             return {"saved": False, "message": "Not saved: pass the preference as one short sentence."}
-        if result == "known":
+        if cleaned.lower() in readable:
             return {"saved": True, "message": "Sanding already remembers that."}
         # Same answer for new text and for text matching a private or unconfirmed memory:
         # the robot learns nothing about what it cannot read.

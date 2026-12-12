@@ -224,6 +224,7 @@ class MemorySuggestion(Base):
     owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("owners.id", ondelete="CASCADE"), nullable=False, index=True)
     workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
     text: Mapped[str] = mapped_column(String(280), nullable=False)
+    consent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)  # the approval it was made under
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 

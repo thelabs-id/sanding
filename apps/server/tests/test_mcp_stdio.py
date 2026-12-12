@@ -91,7 +91,7 @@ def test_tools_server_answers_over_stdio(session):
         server.close()
 
     with session_scope() as s:  # the worker's next tick files the queued suggestion
-        memory.file_suggestions(s)
+        assert memory.file_next_suggestion(s)
     session.expire_all()
     assert [m.status for m in session.scalars(select(Memory))] == ["candidate"]
     audited = [(e.action, e.outcome, e.detail.get("reason"))

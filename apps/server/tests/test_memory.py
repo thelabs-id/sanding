@@ -23,8 +23,10 @@ def remember(text):
 
 def file_queued():
     """What the worker does on its next tick: file the robot's queued suggestions."""
-    with session_scope() as s:
-        memory.file_suggestions(s)
+    while True:
+        with session_scope() as s:
+            if not memory.file_next_suggestion(s):
+                return
 
 
 def prefs(topic=""):

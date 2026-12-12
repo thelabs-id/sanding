@@ -60,10 +60,12 @@ def tick() -> tuple[int, int]:
         recorded = record_due(session)
         expired = expire_stale(session)
         beat(session, "worker", host=socket.gethostname(), recorded=recorded, expired=expired)
-    # Robot suggestions, in their own transaction (memory.file_suggestions).
+    # Robot suggestions, one per transaction (memory.file_next_suggestion).
     try:
-        with session_scope() as session:
-            memory.file_suggestions(session)
+        for _ in range(50):
+            with session_scope() as session:
+                if not memory.file_next_suggestion(session):
+                    break
     except Exception:
         log.exception("could not file robot suggestions")
     # Runtime evidence in its own transaction: a measurement problem never rolls back scheduling.
