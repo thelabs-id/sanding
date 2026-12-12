@@ -3,6 +3,7 @@
 Run: uvicorn sanding.web.app:app
 """
 
+import hashlib
 import logging
 import mimetypes
 import secrets
@@ -60,6 +61,8 @@ NAV = (("/", "Today"), ("/reminders", "Reminders"), ("/memory", "Memory"), ("/ca
        ("/identity", "Companion"), ("/settings", "Settings"), ("/measurements", "Measurements"), ("/audit", "Audit"))
 RECURRENCE_TEXT = {"none": "Once", "daily": "Every day", "weekdays": "Weekdays", "weekly": "Every week"}
 templates.env.globals.update(NAV=NAV, RECURRENCE_TEXT=RECURRENCE_TEXT)
+# A content hash in the stylesheet link, so browsers fetch a changed stylesheet at once after a deploy.
+templates.env.globals["STYLE_VERSION"] = hashlib.sha256((HERE / "static" / "style.css").read_bytes()).hexdigest()[:12]
 
 
 def _minutes(moment: datetime, tz_name: str) -> int:

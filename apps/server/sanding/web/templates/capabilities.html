@@ -227,18 +227,19 @@
 <section aria-labelledby="executions-h" class="cap-section">
   <div class="section-title"><h2 id="executions-h">Recent executions</h2><span class="count">{{ executions|length }}</span></div>
   {% if executions %}
-  <table class="ledger">
-    <thead><tr><th>Time</th><th>Capability</th><th>Actor</th><th>Level</th><th>Provider</th><th>Outcome</th><th>Detail</th></tr></thead>
+  <table class="ledger exec">
+    <thead><tr><th scope="col">Time</th><th scope="col">Capability</th><th scope="col">Actor</th><th scope="col">Level</th><th scope="col">Provider</th><th scope="col">Outcome</th><th scope="col" class="num">Duration</th><th scope="col">Detail</th></tr></thead>
     <tbody>
     {% for ex in executions %}
     <tr>
-      <td class="time mono">{{ when(ex.created_at, tz) }}</td>
+      <td class="time">{{ when(ex.created_at, tz) }}</td>
       <td class="mono">{{ ex.capability }}</td>
       <td>{{ ex.actor|replace('_', ' ') }}</td>
       <td class="mono">{{ ex.grant_level }}</td>
-      <td class="mono">{{ ex.provider or '—' }}</td>
-      <td><span class="tag {{ ex.outcome }}">{{ ex.outcome }}</span></td>
-      <td class="detail">{{ ex.reason }}{% if ex.duration_ms %} · {{ ex.duration_ms }}ms{% endif %}</td>
+      <td class="mono{% if not ex.provider %} nil{% endif %}">{{ ex.provider or '—' }}</td>
+      <td><span class="tag {{ ex.outcome }}">{{ ex.outcome|replace('_', ' ') }}</span></td>
+      <td class="num mono{% if not ex.duration_ms %} nil{% endif %}">{% if ex.duration_ms %}{{ '{:,}'.format(ex.duration_ms) }} ms{% else %}—{% endif %}</td>
+      <td class="detail{% if not ex.reason %} nil{% endif %}">{{ ex.reason|replace('_', ' ') if ex.reason else '—' }}</td>
     </tr>
     {% endfor %}
     </tbody>
