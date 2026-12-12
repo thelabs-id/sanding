@@ -14,7 +14,7 @@ Evidence for the R1 release gate's security checks (ROADMAP R1 gate, SECURITY.md
 
 **Result:** not yet passing. These items remain open:
 - one live drill: the vendor route's revocation and rotation drill (#2; limitation approved by owner on 2026-12-12);
-- host hardening that needs the owner's SSH key first (H1, H2);
+- SSH key-only login (H1; owner chose to keep password login for now, mitigated by fail2ban under H2);
 - items that depend on the backup and offsite decision (#6, #7, #16).
 
 Every other code finding is fixed, apart from #16 (with the backup setup) and the pre-R2 residuals under #12.
@@ -66,7 +66,7 @@ P0 = exploitable now, P1 = before the pilot, P2 = should fix, P3 = hardening.
 
 | # | Pri | Finding | Status |
 |---|---|---|---|
-| H1 | P1 | SSH allows root login with a password, and root has no authorized keys. 9 failed attempts in 24 h. | **Open: owner action.** Add your SSH key, then set `PermitRootLogin prohibit-password` and `PasswordAuthentication no`. Changing this first would lock you out. |
-| H2 | P2 | No host firewall (ufw inactive) and no fail2ban. Only 22, 80 and 443 are listening, so exposure is unchanged today. | **Open: owner approval.** Enable ufw allowing 22/tcp, 80/tcp and 443/tcp+udp, and install fail2ban for SSH. |
+| H1 | P1 | SSH allows root login with a password, and root has no authorized keys. 9 failed attempts in 24 h. | **Deferred by owner (2026-12-12):** owner chose to keep SSH password login for now. Brute-force attempts are rate-limited by fail2ban (H2). When ready, add an SSH key first, then set `PermitRootLogin prohibit-password` and `PasswordAuthentication no`. |
+| H2 | P2 | No host firewall (ufw inactive) and no fail2ban. Only 22, 80 and 443 are listening, so exposure is unchanged today. | **Done 2026-12-12:** `ufw` enabled (default deny incoming, allow outgoing; allowing `22/tcp`, `80/tcp`, `443/tcp`, `443/udp` on IPv4/IPv6) and `fail2ban` installed and enabled for `sshd` (`systemd` backend, `nftables` action, 5 failures in 10 min → 1 h ban escalating up to 24 h). Verified SSH password login unchanged and Sanding `/readyz`, HTTPS `/healthz`, containers and MCP connector healthy. |
 | H3 | P3 | The public `/readyz` reports worker and ledger state. | Accepted: no personal data, and it is useful for an outside uptime monitor. |
 | H4 | — | The database password appeared in session output on 2026-12-11. | **Done:** rotated 2026-12-12. Old password verified rejected; services and the robot connector reconnected. |
